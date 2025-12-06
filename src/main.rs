@@ -138,7 +138,7 @@ fn main() -> Result<()> {
                 table_names[i] = read_table_name(&first_page, cell_offsets[i]);
             }
 
-            print!("{}", table_names.join(", "));
+            print!("{}", table_names.join(" "));
         }
 
         _ => bail!("Missing or invalid command passed: {}", command),
