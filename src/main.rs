@@ -52,12 +52,16 @@ fn read_table_name(page: &[u8], cell_offset: u16) -> String {
 
     // record reader
     let (_, _, rest) = read_next_be_varint(rest);
+
     let (schema_type_serial_code, _, rest) = read_next_be_varint(rest);
     let schema_type_length = content_length_from_serial_code(schema_type_serial_code);
+
     let (schema_name_serial_code, _, rest) = read_next_be_varint(rest);
     let schema_name_length = content_length_from_serial_code(schema_name_serial_code);
+
     let (table_name_serial_code, _, rest) = read_next_be_varint(rest);
     let table_name_length = content_length_from_serial_code(table_name_serial_code);
+
     let (_, _, rest) = read_next_be_varint(rest);
     let (_, _, rest) = read_next_be_varint(rest);
 
@@ -134,7 +138,7 @@ fn main() -> Result<()> {
                 table_names[i] = read_table_name(&first_page, cell_offsets[i]);
             }
 
-            println!("{}", table_names.join(", "));
+            print!("{}", table_names.join(", "));
         }
 
         _ => bail!("Missing or invalid command passed: {}", command),
