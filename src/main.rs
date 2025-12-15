@@ -3,8 +3,17 @@ use std::fs::File;
 use std::io::prelude::*;
 use std::os::unix::fs::FileExt;
 
-// read the next big-endian varint from data
-// return the value, and number of bytes read and remaining data
+#[allow(dead_code)]
+struct SqliteSchemaEntry {
+    obj_type: String, // because `type` is a Rust keyword
+    name: String,
+    tbl_name: String,
+    rootpage: usize,
+    sql: String,
+}
+
+/// Read the next big-endian varint from `data`.
+/// Return the value, and number of bytes read and remaining slice.
 fn read_next_be_varint(data: &[u8]) -> (u16, usize, &[u8]) {
     let length = data.len();
     let mut result: u16 = 0;
@@ -42,15 +51,15 @@ fn content_length_from_serial_code(code: u16) -> u16 {
     }
 }
 
-fn read_table_name(page: &[u8], cell_offset: u16) -> String {
+fn read_schema_entry(page: &[u8], cell_offset: u16) -> SqliteSchemaEntry {
     let cell = &page[cell_offset as usize..];
     let rest: &[u8] = cell;
     // record size
     let (_, _, rest) = read_next_be_varint(rest);
-    // row id
+    // rowid
     let (_, _, rest) = read_next_be_varint(rest);
 
-    // record reader
+    // record header size
     let (_, _, rest) = read_next_be_varint(rest);
 
     let (schema_type_serial_code, _, rest) = read_next_be_varint(rest);
@@ -63,13 +72,83 @@ fn read_table_name(page: &[u8], cell_offset: u16) -> String {
     let table_name_length = content_length_from_serial_code(table_name_serial_code);
 
     let (_, _, rest) = read_next_be_varint(rest);
-    let (_, _, rest) = read_next_be_varint(rest);
+    let rootpage_length: u16 = 1; // assume rootpage_serial_code is always 0x01
 
-    // record body
-    let table_name_offset: u16 = schema_type_length + schema_name_length;
+    let (sql_serial_code, _, rest) = read_next_be_varint(rest);
+    let sql_length = content_length_from_serial_code(sql_serial_code);
+
+    // obj_type
+    let schema_type_offset: usize = 0;
+    let schema_type_bytes =
+        &rest[schema_type_offset..(schema_type_offset + schema_type_length as usize)];
+    let schema_type = String::from_utf8(schema_type_bytes.to_vec()).unwrap();
+
+    // name
+    let schema_name_offset: usize = schema_type_length as usize;
+    let schema_name_bytes =
+        &rest[schema_name_offset..(schema_name_offset + schema_name_length as usize)];
+    let schema_name = String::from_utf8(schema_name_bytes.to_vec()).unwrap();
+
+    // table name
+    let table_name_offset: usize = (schema_type_length + schema_name_length) as usize;
     let table_name_bytes =
-        &rest[table_name_offset as usize..(table_name_offset + table_name_length) as usize];
-    String::from_utf8(table_name_bytes.to_vec()).unwrap()
+        &rest[table_name_offset..(table_name_offset + table_name_length as usize)];
+    let table_name = String::from_utf8(table_name_bytes.to_vec()).unwrap();
+
+    // rootpage
+    let rootpage_offset: usize =
+        (schema_type_length + schema_name_length + table_name_length) as usize;
+    let rootpage_bytes = rest[rootpage_offset];
+    let rootpage = rootpage_bytes as usize;
+
+    // sql
+    let sql_offset =
+        (schema_type_length + schema_name_length + table_name_length + rootpage_length) as usize;
+    let sql_bytes = &rest[sql_offset..(sql_offset + sql_length as usize)];
+    let sql = String::from_utf8(sql_bytes.to_vec()).unwrap();
+
+    SqliteSchemaEntry {
+        obj_type: schema_type,
+        name: schema_name,
+        tbl_name: table_name,
+        rootpage: rootpage,
+        sql: sql,
+    }
+}
+
+fn read_all_schema_entries(db_path: &String) -> Vec<SqliteSchemaEntry> {
+    let mut file = File::open(db_path).unwrap();
+    let file_header_length: usize = 100;
+    let mut file_header: Vec<u8> = vec![0; file_header_length];
+    file.read_exact(&mut file_header).unwrap();
+
+    let page_size = u16::from_be_bytes([file_header[16], file_header[17]]);
+
+    // because the first page includes the file header, so we need to read the first page from the offset 0
+    let mut first_page: Vec<u8> = vec![0; page_size as usize];
+    file.read_exact_at(&mut first_page, 0).unwrap();
+
+    let first_page_header_offset = file_header_length;
+    let first_page_header_length: usize = 8;
+    let first_page_header =
+        &first_page[first_page_header_offset..first_page_header_offset + first_page_header_length];
+    let num_cells: usize =
+        u16::from_be_bytes([first_page_header[3], first_page_header[4]]) as usize;
+
+    let cell_offsets_start = first_page_header_offset + first_page_header_length;
+    let mut cell_offsets: Vec<u16> = vec![0; num_cells];
+    for i in 0..num_cells {
+        cell_offsets[i] = u16::from_be_bytes([
+            first_page[cell_offsets_start + i * 2],
+            first_page[cell_offsets_start + i * 2 + 1],
+        ]);
+    }
+
+    let mut entries: Vec<SqliteSchemaEntry> = Vec::new();
+    for i in 0..num_cells {
+        entries.push(read_schema_entry(&first_page, cell_offsets[i]));
+    }
+    entries
 }
 
 fn main() -> Result<()> {
@@ -82,10 +161,11 @@ fn main() -> Result<()> {
     }
 
     // Parse command and act accordingly
+    let db_path = &args[1];
     let command = &args[2];
     match command.as_str() {
         ".dbinfo" => {
-            let mut file = File::open(&args[1])?;
+            let mut file = File::open(db_path)?;
             let mut header: [u8; 100] = [0; 100];
             file.read_exact(&mut header)?;
 
@@ -106,39 +186,13 @@ fn main() -> Result<()> {
         }
 
         ".tables" => {
-            let mut file = File::open(&args[1])?;
-            let file_header_length: usize = 100;
-            let mut file_header: Vec<u8> = vec![0; file_header_length];
-            file.read_exact(&mut file_header)?;
-
-            let page_size = u16::from_be_bytes([file_header[16], file_header[17]]);
-
-            // because the first page includes the file header, so we need to read the first page from the offset 0
-            let mut first_page: Vec<u8> = vec![0; page_size as usize];
-            file.read_exact_at(&mut first_page, 0)?;
-
-            let first_page_header_offset = file_header_length;
-            let first_page_header_length: usize = 8;
-            let first_page_header = &first_page
-                [first_page_header_offset..first_page_header_offset + first_page_header_length];
-            let num_cells: usize =
-                u16::from_be_bytes([first_page_header[3], first_page_header[4]]) as usize;
-
-            let cell_offsets_start = first_page_header_offset + first_page_header_length;
-            let mut cell_offsets: Vec<u16> = vec![0; num_cells];
-            for i in 0..num_cells {
-                cell_offsets[i] = u16::from_be_bytes([
-                    first_page[cell_offsets_start + i * 2],
-                    first_page[cell_offsets_start + i * 2 + 1],
-                ]);
-            }
-
-            let mut table_names: Vec<String> = vec![String::from(""); num_cells];
-            for i in 0..num_cells {
-                table_names[i] = read_table_name(&first_page, cell_offsets[i]);
-            }
-
-            print!("{}", table_names.join(" "));
+            let all_entries = read_all_schema_entries(db_path);
+            let result = all_entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<&str>>()
+                .join(", ");
+            print!("{}", result);
         }
 
         _ => bail!("Missing or invalid command passed: {}", command),
