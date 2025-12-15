@@ -1,6 +1,5 @@
 use anyhow::{Result, bail};
 use std::fs::File;
-use std::io::prelude::*;
 use std::os::unix::fs::FileExt;
 
 #[allow(dead_code)]
@@ -11,6 +10,9 @@ struct SqliteSchemaEntry {
     rootpage: usize,
     sql: String,
 }
+
+const FILE_HEADER_LENGTH: usize = 100;
+const FIRST_PAGE_HEADER_LENGTH: usize = 8;
 
 /// Read the next big-endian varint from `data`.
 /// Return the value, and number of bytes read and remaining slice.
@@ -49,6 +51,13 @@ fn content_length_from_serial_code(code: u16) -> u16 {
         9 => 0,
         _ => unreachable!("invalid serial code: {}", code),
     }
+}
+
+fn read_page_size(file: &mut File) -> u16 {
+    let mut header: [u8; FILE_HEADER_LENGTH] = [0; FILE_HEADER_LENGTH];
+    file.read_exact_at(&mut header, 0).unwrap();
+    // The page size is stored at the 16th byte offset, using 2 bytes in big-endian order
+    u16::from_be_bytes([header[16], header[17]])
 }
 
 fn read_schema_entry(page: &[u8], cell_offset: u16) -> SqliteSchemaEntry {
@@ -116,26 +125,20 @@ fn read_schema_entry(page: &[u8], cell_offset: u16) -> SqliteSchemaEntry {
     }
 }
 
-fn read_all_schema_entries(db_path: &String) -> Vec<SqliteSchemaEntry> {
-    let mut file = File::open(db_path).unwrap();
-    let file_header_length: usize = 100;
-    let mut file_header: Vec<u8> = vec![0; file_header_length];
-    file.read_exact(&mut file_header).unwrap();
-
-    let page_size = u16::from_be_bytes([file_header[16], file_header[17]]);
+fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
+    let page_size = read_page_size(file);
 
     // because the first page includes the file header, so we need to read the first page from the offset 0
     let mut first_page: Vec<u8> = vec![0; page_size as usize];
     file.read_exact_at(&mut first_page, 0).unwrap();
 
-    let first_page_header_offset = file_header_length;
-    let first_page_header_length: usize = 8;
+    let first_page_header_offset = FILE_HEADER_LENGTH;
     let first_page_header =
-        &first_page[first_page_header_offset..first_page_header_offset + first_page_header_length];
+        &first_page[first_page_header_offset..first_page_header_offset + FIRST_PAGE_HEADER_LENGTH];
     let num_cells: usize =
         u16::from_be_bytes([first_page_header[3], first_page_header[4]]) as usize;
 
-    let cell_offsets_start = first_page_header_offset + first_page_header_length;
+    let cell_offsets_start = first_page_header_offset + FIRST_PAGE_HEADER_LENGTH;
     let mut cell_offsets: Vec<u16> = vec![0; num_cells];
     for i in 0..num_cells {
         cell_offsets[i] = u16::from_be_bytes([
@@ -149,6 +152,15 @@ fn read_all_schema_entries(db_path: &String) -> Vec<SqliteSchemaEntry> {
         entries.push(read_schema_entry(&first_page, cell_offsets[i]));
     }
     entries
+}
+
+fn count_rows_of_table(file: &mut File, table_rootpage_offset: usize) -> u16 {
+    // assume 8-bytes
+    let mut rootpage_header: [u8; 8] = [0; 8];
+    file.read_exact_at(&mut rootpage_header, table_rootpage_offset as u64)
+        .unwrap();
+    // number of cells is number of rows
+    u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
 }
 
 fn main() -> Result<()> {
@@ -166,16 +178,12 @@ fn main() -> Result<()> {
     match command.as_str() {
         ".dbinfo" => {
             let mut file = File::open(db_path)?;
-            let mut header: [u8; 100] = [0; 100];
-            file.read_exact(&mut header)?;
-
-            // The page size is stored at the 16th byte offset, using 2 bytes in big-endian order
-            #[allow(unused_variables)]
-            let page_size = u16::from_be_bytes([header[16], header[17]]);
+            let page_size = read_page_size(&mut file);
 
             // b-tree page header can be 8 or 12 bytes
-            let mut first_page_header: [u8; 8] = [0; 8];
-            file.read_exact(&mut first_page_header)?;
+            let mut first_page_header: [u8; FIRST_PAGE_HEADER_LENGTH] =
+                [0; FIRST_PAGE_HEADER_LENGTH];
+            file.read_exact_at(&mut first_page_header, 100)?;
             let num_cells: u16 = u16::from_be_bytes([first_page_header[3], first_page_header[4]]);
 
             // You can use print statements as follows for debugging, they'll be visible when running tests.
@@ -186,7 +194,8 @@ fn main() -> Result<()> {
         }
 
         ".tables" => {
-            let all_entries = read_all_schema_entries(db_path);
+            let mut file = File::open(db_path)?;
+            let all_entries = read_all_schema_entries(&mut file);
             let result = all_entries
                 .iter()
                 .map(|entry| entry.name.as_str())
@@ -195,7 +204,19 @@ fn main() -> Result<()> {
             print!("{}", result);
         }
 
-        _ => bail!("Missing or invalid command passed: {}", command),
+        command => {
+            let mut file = File::open(db_path)?;
+            let page_size = read_page_size(&mut file);
+            let tokens: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+            let table_name = &tokens[3];
+            let all_entries = read_all_schema_entries(&mut file);
+            let entry = all_entries
+                .iter()
+                .find(|&entry| entry.tbl_name == *table_name)
+                .unwrap();
+            let table_rootpage_offset = (entry.rootpage - 1) * (page_size as usize);
+            println!("{}", count_rows_of_table(&mut file, table_rootpage_offset));
+        }
     }
 
     Ok(())
