@@ -200,7 +200,7 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<&str>>()
-                .join(", ");
+                .join(" ");
             print!("{}", result);
         }
 
