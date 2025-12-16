@@ -1,14 +1,57 @@
 use anyhow::{Result, bail};
+use regex::Regex;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
-#[allow(dead_code)]
 struct SqliteSchemaEntry {
     obj_type: String, // because `type` is a Rust keyword
     name: String,
     tbl_name: String,
     rootpage: usize,
     sql: String,
+}
+
+struct EqualCondition {
+    col_name: String,
+    value: String,
+}
+
+struct SelectQuery {
+    tbl_name: String,
+    is_count: bool,
+    columns: Vec<String>,
+    condition: Option<EqualCondition>,
+}
+
+fn parse_sql_query(command: &str) -> SelectQuery {
+    let re = Regex::new(r"(?i)SELECT\s+(?P<cols>.+?)\s+FROM\s+(?P<table>\w+)(?:\s+WHERE\s+(?P<w_col>\w+)\s*=\s*'(?P<w_val>[^']+)')?").unwrap();
+
+    let caps = re
+        .captures(command)
+        .expect("SQL query did not match expected SELECT format");
+
+    let columns_raw = &caps["cols"];
+    let (columns, is_count) = match columns_raw {
+        "COUNT(*)" => (Vec::<String>::new(), true),
+        columns => (
+            columns.split(',').map(|s| String::from(s.trim())).collect(),
+            false,
+        ),
+    };
+
+    let table = String::from(&caps["table"]);
+
+    let condition: Option<EqualCondition> = caps.name("w_col").map(|col_match| EqualCondition {
+        col_name: col_match.as_str().to_string(),
+        value: caps.name("w_val").unwrap().as_str().to_string(),
+    });
+
+    SelectQuery {
+        tbl_name: table,
+        is_count: is_count,
+        columns: columns,
+        condition: condition,
+    }
 }
 
 const FILE_HEADER_LENGTH: usize = 100;
@@ -279,5 +322,34 @@ mod tests {
         let (value, _, rest) = read_next_be_varint(&input);
         assert_eq!(value, 0);
         assert_eq!(rest, &[]);
+    }
+
+    #[test]
+    fn test_parse_sql_query_multi_columns() {
+        let query = parse_sql_query("SELECT name, color FROM apples");
+        assert_eq!(query.tbl_name, "apples");
+        assert!(!query.is_count);
+        assert_eq!(query.columns, vec!["name", "color"]);
+        assert!(query.condition.is_none());
+    }
+
+    #[test]
+    fn test_parse_sql_query_count() {
+        let query = parse_sql_query("SELECT COUNT(*) FROM apples");
+        assert_eq!(query.tbl_name, "apples");
+        assert!(query.is_count);
+        assert!(query.condition.is_none());
+    }
+
+    #[test]
+    fn test_parse_sql_query_with_where_clause() {
+        let query = parse_sql_query("SELECT name, color FROM apples WHERE color = 'Yellow'");
+        assert_eq!(query.tbl_name, "apples");
+        assert!(!query.is_count);
+        assert_eq!(query.columns, vec!["name", "color"]);
+        assert!(query.condition.is_some());
+        let cond = query.condition.unwrap();
+        assert_eq!(cond.col_name, "color");
+        assert_eq!(cond.value, "Yellow");
     }
 }
