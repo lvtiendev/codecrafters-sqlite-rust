@@ -18,10 +18,20 @@ struct Page {
     raw_page: Vec<u8>,
 }
 
-struct BtreeLeafCell {
+enum Cell {
+    TableBtreeLeaf(TableBtreeLeaf),
+    TableBtreeInterior(TableBtreeInterior),
+}
+
+struct TableBtreeLeaf {
     num_of_bytes: u16,
     rowid: u16,
     record_format: RecordFormat,
+}
+
+struct TableBtreeInterior {
+    left_child_page_number: u16,
+    integer_key: u16,
 }
 
 struct RecordFormatHeader {
@@ -43,7 +53,7 @@ struct SqliteSchemaEntry {
 }
 
 impl SqliteSchemaEntry {
-    fn from_cell(cell: &BtreeLeafCell) -> SqliteSchemaEntry {
+    fn from_cell(cell: &TableBtreeLeaf) -> SqliteSchemaEntry {
         let obj_type = String::from_utf8(cell.record_format.raw_columns[0].clone()).unwrap();
         let name = String::from_utf8(cell.record_format.raw_columns[1].clone()).unwrap();
         let tbl_name = String::from_utf8(cell.record_format.raw_columns[2].clone()).unwrap();
@@ -104,7 +114,7 @@ struct Row {
 }
 
 impl Row {
-    fn from_cell(cell: BtreeLeafCell) -> Row {
+    fn from_cell(cell: TableBtreeLeaf) -> Row {
         Row {
             serial_types: cell.record_format.header.serial_types,
             col_values: cell.record_format.raw_columns,
@@ -283,7 +293,7 @@ fn read_page(file: &mut File, page_offset: u16, page_size: u16) -> Page {
     }
 }
 
-fn read_cell_btree_leaf(page: &Page, cell_offset: u16, num_cols: u8) -> BtreeLeafCell {
+fn read_cell_btree_leaf(page: &Page, cell_offset: u16, num_cols: u8) -> TableBtreeLeaf {
     let cell = &page.raw_page[cell_offset as usize..];
     let mut current_offset: usize = 0;
 
@@ -327,18 +337,44 @@ fn read_cell_btree_leaf(page: &Page, cell_offset: u16, num_cols: u8) -> BtreeLea
         raw_columns,
     };
 
-    BtreeLeafCell {
+    TableBtreeLeaf {
         num_of_bytes: num_of_bytes,
         rowid: row_id,
         record_format,
     }
 }
 
-fn read_cells(page: &Page, num_cols: u8) -> Vec<BtreeLeafCell> {
+fn read_cell_btree_interior(page: &Page, cell_offset: u16) -> TableBtreeInterior {
+    let cell = &page.raw_page[cell_offset as usize..];
+    let left_child_page_number = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]) as u16;
+    let (integer_key, _, _) = read_next_be_varint(&cell[4..]);
+    TableBtreeInterior {
+        left_child_page_number: left_child_page_number,
+        integer_key: integer_key,
+    }
+}
+
+fn read_cells(page: &Page, num_cols: u8) -> Vec<Cell> {
     match page.header.page_type {
         0x0d => (0..page.header.num_cells)
-            .map(|i| read_cell_btree_leaf(&page, page.cell_pointers[i as usize], num_cols))
+            .map(|i| {
+                Cell::TableBtreeLeaf(read_cell_btree_leaf(
+                    &page,
+                    page.cell_pointers[i as usize],
+                    num_cols,
+                ))
+            })
             .collect(),
+
+        0x05 => (0..page.header.num_cells)
+            .map(|i| {
+                Cell::TableBtreeInterior(read_cell_btree_interior(
+                    &page,
+                    page.cell_pointers[i as usize],
+                ))
+            })
+            .collect(),
+
         _ => unreachable!("invalid page type: {}", page.header.page_type),
     }
 }
@@ -347,8 +383,14 @@ fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
     let page_size = read_page_size(file);
     let page = read_page(file, 0, page_size);
     read_cells(&page, 5)
-        .iter()
-        .map(|cell| SqliteSchemaEntry::from_cell(cell))
+        .into_iter()
+        .map(|cell| {
+            if let Cell::TableBtreeLeaf(leaf) = cell {
+                SqliteSchemaEntry::from_cell(&leaf)
+            } else {
+                unreachable!("first page should only contain leaf cells")
+            }
+        })
         .collect()
 }
 
