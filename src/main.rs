@@ -3,22 +3,70 @@ use regex::Regex;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
+const FILE_HEADER_LENGTH: usize = 100;
+const HEADER_LENGTH: usize = 8;
+
+struct PageHeader {
+    page_type: u8,
+    num_cells: u16,
+    cell_content_offset: u16,
+}
+
+struct Page {
+    header: PageHeader,
+    cell_pointers: Vec<u16>,
+    raw_page: Vec<u8>,
+}
+
+struct BtreeLeafCell {
+    num_of_bytes: u16,
+    rowid: u16,
+    record_format: RecordFormat,
+}
+
+struct RecordFormatHeader {
+    header_size: u16,
+    serial_types: Vec<u16>,
+}
+
+struct RecordFormat {
+    header: RecordFormatHeader,
+    raw_columns: Vec<Vec<u8>>,
+}
+
 struct SqliteSchemaEntry {
     obj_type: String, // because `type` is a Rust keyword
     name: String,
     tbl_name: String,
-    rootpage: usize,
+    rootpage: u16,
     sql: String,
+}
+
+impl SqliteSchemaEntry {
+    fn from_cell(cell: &BtreeLeafCell) -> SqliteSchemaEntry {
+        let obj_type = String::from_utf8(cell.record_format.raw_columns[0].clone()).unwrap();
+        let name = String::from_utf8(cell.record_format.raw_columns[1].clone()).unwrap();
+        let tbl_name = String::from_utf8(cell.record_format.raw_columns[2].clone()).unwrap();
+        let rootpage = cell.record_format.raw_columns[3][0] as u16;
+        let sql = String::from_utf8(cell.record_format.raw_columns[4].clone()).unwrap();
+        SqliteSchemaEntry {
+            obj_type,
+            name,
+            tbl_name,
+            rootpage,
+            sql,
+        }
+    }
 }
 
 struct Table {
     tbl_name: String,
     col_names: Vec<String>,
-    rootpage_offset: usize,
+    rootpage_offset: u16,
 }
 
 impl Table {
-    fn new(tbl_name: &str, sql: &str, offset: usize) -> Table {
+    fn new(tbl_name: &str, sql: &str, offset: u16) -> Table {
         let open_brace = sql.find('(').unwrap();
         let close_brace = sql.find(')').unwrap();
         let mut col_names: Vec<String> = Vec::new();
@@ -137,9 +185,6 @@ impl SelectQuery {
     }
 }
 
-const FILE_HEADER_LENGTH: usize = 100;
-const FIRST_PAGE_HEADER_LENGTH: usize = 8;
-
 /// Read the next big-endian varint from `data`.
 /// Return the value, and number of bytes read and remaining slice.
 fn read_next_be_varint(data: &[u8]) -> (u16, usize, &[u8]) {
@@ -186,61 +231,12 @@ fn read_page_size(file: &mut File) -> u16 {
     u16::from_be_bytes([header[16], header[17]])
 }
 
-fn read_schema_entry(page: &[u8], cell_offset: u16) -> SqliteSchemaEntry {
-    let cell = &page[cell_offset as usize..];
-    let rest: &[u8] = cell;
-    // record size
-    let (_, _, rest) = read_next_be_varint(rest);
-    // rowid
-    let (_, _, rest) = read_next_be_varint(rest);
-
-    // record header size
-    let (_, _, rest) = read_next_be_varint(rest);
-
-    let (schema_type_serial_code, _, rest) = read_next_be_varint(rest);
-    let schema_type_length = content_length_from_serial_code(schema_type_serial_code);
-
-    let (schema_name_serial_code, _, rest) = read_next_be_varint(rest);
-    let schema_name_length = content_length_from_serial_code(schema_name_serial_code);
-
-    let (table_name_serial_code, _, rest) = read_next_be_varint(rest);
-    let table_name_length = content_length_from_serial_code(table_name_serial_code);
-
-    let (_, _, rest) = read_next_be_varint(rest);
-    let rootpage_length: u16 = 1; // assume rootpage_serial_code is always 0x01
-
-    let (sql_serial_code, _, rest) = read_next_be_varint(rest);
-    let sql_length = content_length_from_serial_code(sql_serial_code);
-
-    // obj_type
-    let schema_type_offset: usize = 0;
-    let schema_type_bytes =
-        &rest[schema_type_offset..(schema_type_offset + schema_type_length as usize)];
-    let schema_type = String::from_utf8(schema_type_bytes.to_vec()).unwrap();
-
-    // name
-    let schema_name_offset: usize = schema_type_length as usize;
-    let schema_name_bytes =
-        &rest[schema_name_offset..(schema_name_offset + schema_name_length as usize)];
-    let schema_name = String::from_utf8(schema_name_bytes.to_vec()).unwrap();
-
-    // table name
-    let table_name_offset: usize = (schema_type_length + schema_name_length) as usize;
-    let table_name_bytes =
-        &rest[table_name_offset..(table_name_offset + table_name_length as usize)];
-    let table_name = String::from_utf8(table_name_bytes.to_vec()).unwrap();
-
-    // rootpage
-    let rootpage_offset: usize =
-        (schema_type_length + schema_name_length + table_name_length) as usize;
-    let rootpage_bytes = rest[rootpage_offset];
-    let rootpage = rootpage_bytes as usize;
-
-    // sql
-    let sql_offset =
-        (schema_type_length + schema_name_length + table_name_length + rootpage_length) as usize;
-    let sql_bytes = &rest[sql_offset..(sql_offset + sql_length as usize)];
-    let sql = String::from_utf8(sql_bytes.to_vec()).unwrap();
+fn parse_schema_entry(cell: &BtreeLeafCell) -> SqliteSchemaEntry {
+    let schema_type = String::from_utf8(cell.record_format.raw_columns[0].clone()).unwrap();
+    let schema_name = String::from_utf8(cell.record_format.raw_columns[1].clone()).unwrap();
+    let table_name = String::from_utf8(cell.record_format.raw_columns[2].clone()).unwrap();
+    let rootpage = cell.record_format.raw_columns[3][0] as u16;
+    let sql = String::from_utf8(cell.record_format.raw_columns[4].clone()).unwrap();
 
     SqliteSchemaEntry {
         obj_type: schema_type,
@@ -251,31 +247,111 @@ fn read_schema_entry(page: &[u8], cell_offset: u16) -> SqliteSchemaEntry {
     }
 }
 
-fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
-    let page_size = read_page_size(file);
+fn read_page(file: &mut File, page_offset: usize, page_size: u16) -> Page {
+    let is_first_page = page_offset == 0;
 
-    // because the first page includes the file header, so we need to read the first page from the offset 0
-    let mut first_page: Vec<u8> = vec![0; page_size as usize];
-    file.read_exact_at(&mut first_page, 0).unwrap();
+    let mut raw_page: Vec<u8> = vec![0; page_size as usize];
+    file.read_exact_at(&mut raw_page, page_offset as u64)
+        .unwrap();
 
-    let first_page_header_offset = FILE_HEADER_LENGTH;
-    let first_page_header =
-        &first_page[first_page_header_offset..first_page_header_offset + FIRST_PAGE_HEADER_LENGTH];
-    let num_cells: usize =
-        u16::from_be_bytes([first_page_header[3], first_page_header[4]]) as usize;
+    let header_offset = if is_first_page { FILE_HEADER_LENGTH } else { 0 };
 
-    let cell_offsets_start = first_page_header_offset + FIRST_PAGE_HEADER_LENGTH;
-    let mut cell_offsets: Vec<u16> = vec![0; num_cells];
-    for i in 0..num_cells {
+    // Read header
+    let raw_header = &raw_page[header_offset..header_offset + HEADER_LENGTH];
+    let page_type = raw_header[0];
+    let num_cells = u16::from_be_bytes([raw_header[3], raw_header[4]]);
+    let cell_content_offset = u16::from_be_bytes([raw_header[5], raw_header[6]]);
+    let header = PageHeader {
+        page_type: page_type,
+        num_cells: num_cells,
+        cell_content_offset: cell_content_offset,
+    };
+
+    // Read cell pointers
+    let cell_offsets_start = header_offset + HEADER_LENGTH;
+    let mut cell_offsets: Vec<u16> = vec![0; num_cells as usize];
+    for i in 0..num_cells as usize {
         cell_offsets[i] = u16::from_be_bytes([
-            first_page[cell_offsets_start + i * 2],
-            first_page[cell_offsets_start + i * 2 + 1],
+            raw_page[cell_offsets_start + i * 2],
+            raw_page[cell_offsets_start + i * 2 + 1],
         ]);
     }
 
+    Page {
+        header: header,
+        cell_pointers: cell_offsets,
+        raw_page: raw_page,
+    }
+}
+
+fn read_cell_btree_leaf(page: &Page, cell_offset: u16, num_cols: u8) -> BtreeLeafCell {
+    let cell = &page.raw_page[cell_offset as usize..];
+    let mut current_offset: usize = 0;
+
+    let (num_of_bytes, read, _) = read_next_be_varint(&cell[current_offset..]);
+    current_offset += read;
+
+    let (row_id, read, _) = read_next_be_varint(&cell[current_offset..]);
+    current_offset += read;
+
+    let (record_format_header_size, read, _) = read_next_be_varint(&cell[current_offset..]);
+    current_offset += read;
+
+    let mut serial_types: Vec<u16> = Vec::new();
+    for _i in 0..num_cols {
+        let (serial_type, read, _) = read_next_be_varint(&cell[current_offset..]);
+        current_offset += read;
+        serial_types.push(serial_type);
+    }
+    let record_format_header = RecordFormatHeader {
+        header_size: record_format_header_size,
+        serial_types: serial_types,
+    };
+
+    let mut raw_columns: Vec<Vec<u8>> = Vec::new();
+    for i in 0..num_cols {
+        let content_length =
+            content_length_from_serial_code(record_format_header.serial_types[i as usize]);
+        let column = &cell[current_offset..(current_offset + content_length as usize)];
+        raw_columns.push(column.to_vec());
+        current_offset += content_length as usize;
+    }
+    let record_format = RecordFormat {
+        header: record_format_header,
+        raw_columns: raw_columns,
+    };
+
+    BtreeLeafCell {
+        num_of_bytes: num_of_bytes,
+        rowid: row_id,
+        record_format: record_format,
+    }
+}
+
+fn read_cells(page: &Page, num_cols: u8) -> Vec<BtreeLeafCell> {
+    let mut cells: Vec<BtreeLeafCell> = Vec::new();
+    for i in 0..page.header.num_cells {
+        match page.header.page_type {
+            0x0d => {
+                cells.push(read_cell_btree_leaf(
+                    &page,
+                    page.cell_pointers[i as usize],
+                    num_cols,
+                ));
+            }
+            _ => unreachable!("invalid page type: {}", page.header.page_type),
+        }
+    }
+    cells
+}
+
+fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
+    let page_size = read_page_size(file);
+    let page = read_page(file, 0, page_size);
+    let cells = read_cells(&page, 5);
     let mut entries: Vec<SqliteSchemaEntry> = Vec::new();
-    for i in 0..num_cells {
-        entries.push(read_schema_entry(&first_page, cell_offsets[i]));
+    for cell in cells {
+        entries.push(SqliteSchemaEntry::from_cell(&cell));
     }
     entries
 }
@@ -285,6 +361,7 @@ fn count_rows(file: &mut File, table: &Table) -> u16 {
     let mut rootpage_header: [u8; 8] = [0; 8];
     file.read_exact_at(&mut rootpage_header, table.rootpage_offset as u64)
         .unwrap();
+    // assume table only consists of 1 data page
     // number of cells is number of rows
     u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
 }
@@ -324,18 +401,13 @@ fn main() -> Result<()> {
         ".dbinfo" => {
             let mut file = File::open(db_path)?;
             let page_size = read_page_size(&mut file);
-
-            // b-tree page header can be 8 or 12 bytes
-            let mut first_page_header: [u8; FIRST_PAGE_HEADER_LENGTH] =
-                [0; FIRST_PAGE_HEADER_LENGTH];
-            file.read_exact_at(&mut first_page_header, 100)?;
-            let num_cells: u16 = u16::from_be_bytes([first_page_header[3], first_page_header[4]]);
+            let first_page = read_page(&mut file, 0, page_size);
 
             // You can use print statements as follows for debugging, they'll be visible when running tests.
             eprintln!("Logs from your program will appear here!");
 
             println!("database page size: {}", page_size);
-            println!("number of tables: {}", num_cells);
+            println!("number of tables: {}", first_page.header.num_cells);
         }
 
         ".tables" => {
@@ -358,7 +430,7 @@ fn main() -> Result<()> {
                 .find(|&entry| entry.tbl_name == query.tbl_name)
                 .unwrap();
             let page_size = read_page_size(&mut file);
-            let table_rootpage_offset = (entry.rootpage - 1) * (page_size as usize);
+            let table_rootpage_offset = (entry.rootpage - 1) * page_size;
             let table = Table::new(&entry.tbl_name, &entry.sql, table_rootpage_offset);
             handle_query(&mut file, &table, &query);
         }
