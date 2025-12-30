@@ -69,14 +69,13 @@ impl Table {
     fn new(tbl_name: &str, sql: &str, offset: u16) -> Table {
         let open_brace = sql.find('(').unwrap();
         let close_brace = sql.find(')').unwrap();
-        let mut col_names: Vec<String> = Vec::new();
-        for part in sql[open_brace + 1..close_brace].split(',') {
-            let col = part.split_whitespace().next().unwrap();
-            col_names.push(col.to_string());
-        }
+        let col_names = sql[open_brace + 1..close_brace]
+            .split(',')
+            .map(|part| part.split_whitespace().next().unwrap().to_string())
+            .collect();
         Table {
             tbl_name: tbl_name.to_string(),
-            col_names: col_names,
+            col_names,
             rootpage_offset: offset,
         }
     }
@@ -84,15 +83,7 @@ impl Table {
     fn col_indices_by_name(&self, col_names: &Vec<String>) -> Vec<usize> {
         col_names
             .iter()
-            .map(|col| {
-                self.col_names
-                    .iter()
-                    .position(|name| name == col)
-                    .expect(&format!(
-                        "Column '{}' not found in table '{}'",
-                        col, self.tbl_name
-                    ))
-            })
+            .map(|col| self.col_index_by_name(col))
             .collect()
     }
 
@@ -113,12 +104,10 @@ struct Row {
 }
 
 impl Row {
-    fn from_cell(cell: &BtreeLeafCell) -> Row {
-        let serial_types = cell.record_format.header.serial_types.clone();
-        let col_values = cell.record_format.raw_columns.clone();
+    fn from_cell(cell: BtreeLeafCell) -> Row {
         Row {
-            serial_types: serial_types,
-            col_values: col_values,
+            serial_types: cell.record_format.header.serial_types,
+            col_values: cell.record_format.raw_columns,
         }
     }
 
@@ -278,17 +267,18 @@ fn read_page(file: &mut File, page_offset: u16, page_size: u16) -> Page {
 
     // Read cell pointers
     let cell_offsets_start = header_offset + HEADER_LENGTH;
-    let mut cell_offsets: Vec<u16> = vec![0; num_cells as usize];
-    for i in 0..num_cells as usize {
-        cell_offsets[i] = u16::from_be_bytes([
-            raw_page[cell_offsets_start + i * 2],
-            raw_page[cell_offsets_start + i * 2 + 1],
-        ]);
-    }
+    let cell_pointers = (0..num_cells as usize)
+        .map(|i| {
+            u16::from_be_bytes([
+                raw_page[cell_offsets_start + i * 2],
+                raw_page[cell_offsets_start + i * 2 + 1],
+            ])
+        })
+        .collect();
 
     Page {
         header: header,
-        cell_pointers: cell_offsets,
+        cell_pointers,
         raw_page: raw_page,
     }
 }
@@ -306,63 +296,60 @@ fn read_cell_btree_leaf(page: &Page, cell_offset: u16, num_cols: u8) -> BtreeLea
     let (record_format_header_size, read, _) = read_next_be_varint(&cell[current_offset..]);
     current_offset += read;
 
-    let mut serial_types: Vec<u16> = Vec::new();
-    for _i in 0..num_cols {
-        let (serial_type, read, _) = read_next_be_varint(&cell[current_offset..]);
-        current_offset += read;
-        serial_types.push(serial_type);
-    }
+    let (serial_types, new_offset) = (0..num_cols).fold(
+        (Vec::with_capacity(num_cols as usize), current_offset),
+        |(mut types, offset), _| {
+            let (serial_type, read, _) = read_next_be_varint(&cell[offset..]);
+            types.push(serial_type);
+            (types, offset + read)
+        },
+    );
+    current_offset = new_offset;
+
     let record_format_header = RecordFormatHeader {
         header_size: record_format_header_size,
-        serial_types: serial_types,
+        serial_types,
     };
 
-    let mut raw_columns: Vec<Vec<u8>> = Vec::new();
-    for i in 0..num_cols {
-        let content_length =
-            content_length_from_serial_code(record_format_header.serial_types[i as usize]);
-        let column = &cell[current_offset..(current_offset + content_length as usize)];
-        raw_columns.push(column.to_vec());
-        current_offset += content_length as usize;
-    }
+    let (raw_columns, _) = (0..num_cols).fold(
+        (Vec::with_capacity(num_cols as usize), current_offset),
+        |(mut cols, offset), i| {
+            let content_length =
+                content_length_from_serial_code(record_format_header.serial_types[i as usize]);
+            let end = offset + content_length as usize;
+            cols.push(cell[offset..end].to_vec());
+            (cols, end)
+        },
+    );
+
     let record_format = RecordFormat {
         header: record_format_header,
-        raw_columns: raw_columns,
+        raw_columns,
     };
 
     BtreeLeafCell {
         num_of_bytes: num_of_bytes,
         rowid: row_id,
-        record_format: record_format,
+        record_format,
     }
 }
 
 fn read_cells(page: &Page, num_cols: u8) -> Vec<BtreeLeafCell> {
-    let mut cells: Vec<BtreeLeafCell> = Vec::new();
-    for i in 0..page.header.num_cells {
-        match page.header.page_type {
-            0x0d => {
-                cells.push(read_cell_btree_leaf(
-                    &page,
-                    page.cell_pointers[i as usize],
-                    num_cols,
-                ));
-            }
-            _ => unreachable!("invalid page type: {}", page.header.page_type),
-        }
+    match page.header.page_type {
+        0x0d => (0..page.header.num_cells)
+            .map(|i| read_cell_btree_leaf(&page, page.cell_pointers[i as usize], num_cols))
+            .collect(),
+        _ => unreachable!("invalid page type: {}", page.header.page_type),
     }
-    cells
 }
 
 fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
     let page_size = read_page_size(file);
     let page = read_page(file, 0, page_size);
-    let cells = read_cells(&page, 5);
-    let mut entries: Vec<SqliteSchemaEntry> = Vec::new();
-    for cell in cells {
-        entries.push(SqliteSchemaEntry::from_cell(&cell));
-    }
-    entries
+    read_cells(&page, 5)
+        .iter()
+        .map(|cell| SqliteSchemaEntry::from_cell(cell))
+        .collect()
 }
 
 fn count_rows(file: &mut File, table: &Table) -> u16 {
@@ -381,18 +368,23 @@ fn select_rows(file: &mut File, table: &Table, query: &SelectQuery) -> Vec<Row> 
     let page_size = read_page_size(file);
     let data_page = read_page(file, table.rootpage_offset, page_size);
     let cells = read_cells(&data_page, table.col_names.len() as u8);
-    let mut rows: Vec<Row> = Vec::new();
-    for cell in cells {
-        let row = Row::from_cell(&cell);
-        if let Some(cond) = &query.condition {
-            let col_idx = table.col_index_by_name(&cond.col_name);
-            if !row.match_column(col_idx, &cond.value) {
-                continue;
+
+    let col_idx = query
+        .condition
+        .as_ref()
+        .map(|cond| table.col_index_by_name(&cond.col_name));
+
+    cells
+        .into_iter()
+        .map(Row::from_cell)
+        .filter(|row| {
+            if let Some(cond) = &query.condition {
+                row.match_column(col_idx.unwrap(), &cond.value)
+            } else {
+                true
             }
-        }
-        rows.push(row);
-    }
-    rows
+        })
+        .collect()
 }
 
 fn handle_query(file: &mut File, table: &Table, query: &SelectQuery) {
