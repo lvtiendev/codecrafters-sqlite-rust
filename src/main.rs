@@ -98,12 +98,21 @@ impl Table {
 }
 
 struct Row {
-    serial_types: Vec<u8>,    // serial type of each column
+    serial_types: Vec<u16>,   // serial type of each column
     col_values: Vec<Vec<u8>>, // value of each column, in bytes
 }
 
 impl Row {
-    fn value_to_string(serial_type: u8, value: &[u8]) -> String {
+    fn from_cell(cell: &BtreeLeafCell) -> Row {
+        let serial_types = cell.record_format.header.serial_types.clone();
+        let col_values = cell.record_format.raw_columns.clone();
+        Row {
+            serial_types: serial_types,
+            col_values: col_values,
+        }
+    }
+
+    fn value_to_string(serial_type: u16, value: &[u8]) -> String {
         if serial_type >= 13 && serial_type % 2 == 1 {
             return String::from_utf8(value.to_vec()).unwrap();
         }
@@ -231,23 +240,7 @@ fn read_page_size(file: &mut File) -> u16 {
     u16::from_be_bytes([header[16], header[17]])
 }
 
-fn parse_schema_entry(cell: &BtreeLeafCell) -> SqliteSchemaEntry {
-    let schema_type = String::from_utf8(cell.record_format.raw_columns[0].clone()).unwrap();
-    let schema_name = String::from_utf8(cell.record_format.raw_columns[1].clone()).unwrap();
-    let table_name = String::from_utf8(cell.record_format.raw_columns[2].clone()).unwrap();
-    let rootpage = cell.record_format.raw_columns[3][0] as u16;
-    let sql = String::from_utf8(cell.record_format.raw_columns[4].clone()).unwrap();
-
-    SqliteSchemaEntry {
-        obj_type: schema_type,
-        name: schema_name,
-        tbl_name: table_name,
-        rootpage: rootpage,
-        sql: sql,
-    }
-}
-
-fn read_page(file: &mut File, page_offset: usize, page_size: u16) -> Page {
+fn read_page(file: &mut File, page_offset: u16, page_size: u16) -> Page {
     let is_first_page = page_offset == 0;
 
     let mut raw_page: Vec<u8> = vec![0; page_size as usize];
@@ -357,17 +350,26 @@ fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
 }
 
 fn count_rows(file: &mut File, table: &Table) -> u16 {
+    // assume table only consists of 1 data page
+
     // assume 8-bytes
     let mut rootpage_header: [u8; 8] = [0; 8];
     file.read_exact_at(&mut rootpage_header, table.rootpage_offset as u64)
         .unwrap();
-    // assume table only consists of 1 data page
     // number of cells is number of rows
     u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
 }
 
 fn select_rows(file: &mut File, table: &Table) -> Vec<Row> {
-    Vec::new()
+    // assume table only consists of 1 data page
+    let page_size = read_page_size(file);
+    let data_page = read_page(file, table.rootpage_offset, page_size);
+    let cells = read_cells(&data_page, table.col_names.len() as u8);
+    let mut rows: Vec<Row> = Vec::new();
+    for cell in cells {
+        rows.push(Row::from_cell(&cell));
+    }
+    rows
 }
 
 fn handle_query(file: &mut File, table: &Table, query: &SelectQuery) {
