@@ -95,6 +95,16 @@ impl Table {
             })
             .collect()
     }
+
+    fn col_index_by_name(&self, col_name: &str) -> usize {
+        self.col_names
+            .iter()
+            .position(|name| name == col_name)
+            .expect(&format!(
+                "Column '{}' not found in table '{}'",
+                col_name, self.tbl_name
+            ))
+    }
 }
 
 struct Row {
@@ -142,6 +152,12 @@ impl Row {
             .collect::<Vec<String>>()
             .join("|");
         result.to_string()
+    }
+
+    fn match_column(&self, col_idx: usize, value: &str) -> bool {
+        let col_value = &self.col_values[col_idx];
+        let serial_type = self.serial_types[col_idx];
+        Row::value_to_string(serial_type, col_value) == value
     }
 }
 
@@ -360,14 +376,21 @@ fn count_rows(file: &mut File, table: &Table) -> u16 {
     u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
 }
 
-fn select_rows(file: &mut File, table: &Table) -> Vec<Row> {
+fn select_rows(file: &mut File, table: &Table, query: &SelectQuery) -> Vec<Row> {
     // assume table only consists of 1 data page
     let page_size = read_page_size(file);
     let data_page = read_page(file, table.rootpage_offset, page_size);
     let cells = read_cells(&data_page, table.col_names.len() as u8);
     let mut rows: Vec<Row> = Vec::new();
     for cell in cells {
-        rows.push(Row::from_cell(&cell));
+        let row = Row::from_cell(&cell);
+        if let Some(cond) = &query.condition {
+            let col_idx = table.col_index_by_name(&cond.col_name);
+            if !row.match_column(col_idx, &cond.value) {
+                continue;
+            }
+        }
+        rows.push(row);
     }
     rows
 }
@@ -376,7 +399,7 @@ fn handle_query(file: &mut File, table: &Table, query: &SelectQuery) {
     if query.is_count {
         println!("{}", count_rows(file, table));
     } else {
-        let rows = select_rows(file, table);
+        let rows = select_rows(file, table, query);
         let col_indices = table.col_indices_by_name(&query.columns);
         let result = rows
             .iter()
