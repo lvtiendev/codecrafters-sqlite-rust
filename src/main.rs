@@ -32,10 +32,60 @@ impl Table {
             rootpage_offset: offset,
         }
     }
+
+    fn col_indices_by_name(&self, col_names: &Vec<String>) -> Vec<usize> {
+        col_names
+            .iter()
+            .map(|col| {
+                self.col_names
+                    .iter()
+                    .position(|name| name == col)
+                    .expect(&format!(
+                        "Column '{}' not found in table '{}'",
+                        col, self.tbl_name
+                    ))
+            })
+            .collect()
+    }
 }
 
 struct Row {
+    serial_types: Vec<u8>,    // serial type of each column
     col_values: Vec<Vec<u8>>, // value of each column, in bytes
+}
+
+impl Row {
+    fn value_to_string(serial_type: u8, value: &[u8]) -> String {
+        if serial_type >= 13 && serial_type % 2 == 1 {
+            return String::from_utf8(value.to_vec()).unwrap();
+        }
+
+        match serial_type {
+            0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 => {
+                i64::from_be_bytes(value.try_into().unwrap()).to_string()
+            }
+            0x07 => {
+                let float = f64::from_be_bytes(value.try_into().unwrap());
+                float.to_string()
+            }
+            0x08 => String::from("0"),
+            0x09 => String::from("1"),
+            _ => unreachable!("invalid serial type: {}", serial_type),
+        }
+    }
+
+    fn output_format(&self, columns: &[usize]) -> String {
+        let result = columns
+            .iter()
+            .map(|&col_idx| {
+                let col_value = &self.col_values[col_idx];
+                let serial_type = self.serial_types[col_idx];
+                Row::value_to_string(serial_type, col_value)
+            })
+            .collect::<Vec<String>>()
+            .join("|");
+        result.to_string()
+    }
 }
 
 struct EqualCondition {
@@ -247,6 +297,14 @@ fn handle_query(file: &mut File, table: &Table, query: &SelectQuery) {
     if query.is_count {
         println!("{}", count_rows(file, table));
     } else {
+        let rows = select_rows(file, table);
+        let col_indices = table.col_indices_by_name(&query.columns);
+        let result = rows
+            .iter()
+            .map(|row| row.output_format(&col_indices))
+            .collect::<Vec<String>>()
+            .join("\n");
+        println!("{}", result);
     }
 }
 
@@ -395,5 +453,45 @@ mod tests {
         let cond = query.condition.unwrap();
         assert_eq!(cond.col_name, "color");
         assert_eq!(cond.value, "Yellow");
+    }
+
+    #[test]
+    fn test_output_format_single_column() {
+        let row = Row {
+            serial_types: vec![0x09],
+            col_values: vec![vec![]], // 0x09 maps to "1" regardless of value
+        };
+        let columns = vec![0];
+        assert_eq!(row.output_format(&columns), "1");
+    }
+
+    #[test]
+    fn test_output_format_multiple_columns() {
+        // Serial types 0x08: "0", 0x09: "1"
+        let row = Row {
+            serial_types: vec![0x08, 0x09],
+            col_values: vec![vec![], vec![]],
+        };
+        assert_eq!(row.output_format(&[0, 1]), "0|1");
+    }
+
+    #[test]
+    fn test_output_format_text_column() {
+        // Serial type 13: text value "foo"
+        let row = Row {
+            serial_types: vec![13],
+            col_values: vec![b"foo".to_vec()],
+        };
+        assert_eq!(row.output_format(&[0]), "foo");
+    }
+
+    #[test]
+    fn test_output_format_all_types() {
+        // 0x09: "1", 0x08: "0", 13: text
+        let row = Row {
+            serial_types: vec![0x09, 0x08, 13],
+            col_values: vec![vec![], vec![], b"abc".to_vec()],
+        };
+        assert_eq!(row.output_format(&[2, 0, 1]), "abc|1|0");
     }
 }
