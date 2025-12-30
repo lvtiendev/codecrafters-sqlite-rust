@@ -11,6 +11,33 @@ struct SqliteSchemaEntry {
     sql: String,
 }
 
+struct Table {
+    tbl_name: String,
+    col_names: Vec<String>,
+    rootpage_offset: usize,
+}
+
+impl Table {
+    fn new(tbl_name: &str, sql: &str, offset: usize) -> Table {
+        let open_brace = sql.find('(').unwrap();
+        let close_brace = sql.find(')').unwrap();
+        let mut col_names: Vec<String> = Vec::new();
+        for part in sql[open_brace + 1..close_brace].split(',') {
+            let col = part.split_whitespace().next().unwrap();
+            col_names.push(col.to_string());
+        }
+        Table {
+            tbl_name: tbl_name.to_string(),
+            col_names: col_names,
+            rootpage_offset: offset,
+        }
+    }
+}
+
+struct Row {
+    col_values: Vec<Vec<u8>>, // value of each column, in bytes
+}
+
 struct EqualCondition {
     col_name: String,
     value: String,
@@ -203,13 +230,24 @@ fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
     entries
 }
 
-fn count_rows_of_table(file: &mut File, table_rootpage_offset: usize) -> u16 {
+fn count_rows(file: &mut File, table: &Table) -> u16 {
     // assume 8-bytes
     let mut rootpage_header: [u8; 8] = [0; 8];
-    file.read_exact_at(&mut rootpage_header, table_rootpage_offset as u64)
+    file.read_exact_at(&mut rootpage_header, table.rootpage_offset as u64)
         .unwrap();
     // number of cells is number of rows
     u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
+}
+
+fn select_rows(file: &mut File, table: &Table) -> Vec<Row> {
+    Vec::new()
+}
+
+fn handle_query(file: &mut File, table: &Table, query: &SelectQuery) {
+    if query.is_count {
+        println!("{}", count_rows(file, table));
+    } else {
+    }
 }
 
 fn main() -> Result<()> {
@@ -256,16 +294,15 @@ fn main() -> Result<()> {
         command => {
             let mut file = File::open(db_path)?;
             let query = SelectQuery::new(command);
-            let page_size = read_page_size(&mut file);
-            let tokens: Vec<String> = command.split_whitespace().map(str::to_string).collect();
-            let table_name = &tokens[3];
             let all_entries = read_all_schema_entries(&mut file);
             let entry = all_entries
                 .iter()
-                .find(|&entry| entry.tbl_name == *table_name)
+                .find(|&entry| entry.tbl_name == query.tbl_name)
                 .unwrap();
+            let page_size = read_page_size(&mut file);
             let table_rootpage_offset = (entry.rootpage - 1) * (page_size as usize);
-            println!("{}", count_rows_of_table(&mut file, table_rootpage_offset));
+            let table = Table::new(&entry.tbl_name, &entry.sql, table_rootpage_offset);
+            handle_query(&mut file, &table, &query);
         }
     }
 
