@@ -4,23 +4,24 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 const FILE_HEADER_LENGTH: usize = 100;
-const HEADER_LENGTH: usize = 8;
+const HEADER_LENGTH_BASE: usize = 8;
+const HEADER_LENGTH_RIGHT_MOST_PAGE_NUMBER: usize = 4;
+
+const PAGE_TYPE_TABLE_BTREE_LEAF: u8 = 0x0d;
+const PAGE_TYPE_TABLE_BTREE_INTERIOR: u8 = 0x05;
 
 struct PageHeader {
     page_type: u8,
     num_cells: u16,
     cell_content_offset: u16,
+    right_most_page_number: Option<u16>,
 }
 
 struct Page {
+    page_offset: u16,
     header: PageHeader,
     cell_pointers: Vec<u16>,
     raw_page: Vec<u8>,
-}
-
-enum Cell {
-    TableBtreeLeaf(TableBtreeLeaf),
-    TableBtreeInterior(TableBtreeInterior),
 }
 
 struct TableBtreeLeaf {
@@ -127,6 +128,7 @@ impl Row {
         }
 
         match serial_type {
+            0x00 => String::from("NULL"),
             0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 => {
                 i64::from_be_bytes(value.try_into().unwrap()).to_string()
             }
@@ -225,7 +227,7 @@ fn read_next_be_varint(data: &[u8]) -> (u16, usize, &[u8]) {
     (result, length, &[] as &[u8])
 }
 
-fn content_length_from_serial_code(code: u16) -> u16 {
+fn num_bytes_from_serial_code(code: u16) -> u16 {
     if code >= 12 && code % 2 == 0 {
         return (code - 12) / 2;
     }
@@ -264,19 +266,33 @@ fn read_page(file: &mut File, page_offset: u16, page_size: u16) -> Page {
 
     let header_offset = if is_first_page { FILE_HEADER_LENGTH } else { 0 };
 
-    // Read header
-    let raw_header = &raw_page[header_offset..header_offset + HEADER_LENGTH];
-    let page_type = raw_header[0];
+    // Read header, with optional right most page number
+    let page_type = raw_page[header_offset];
+    let header_length = if page_type == PAGE_TYPE_TABLE_BTREE_INTERIOR {
+        HEADER_LENGTH_BASE + HEADER_LENGTH_RIGHT_MOST_PAGE_NUMBER
+    } else {
+        HEADER_LENGTH_BASE
+    };
+    let raw_header = &raw_page[header_offset..header_offset + header_length];
     let num_cells = u16::from_be_bytes([raw_header[3], raw_header[4]]);
     let cell_content_offset = u16::from_be_bytes([raw_header[5], raw_header[6]]);
+    let right_most = if page_type == PAGE_TYPE_TABLE_BTREE_INTERIOR {
+        Some(
+            u32::from_be_bytes([raw_header[8], raw_header[9], raw_header[10], raw_header[11]])
+                as u16,
+        )
+    } else {
+        None
+    };
     let header = PageHeader {
         page_type: page_type,
         num_cells: num_cells,
         cell_content_offset: cell_content_offset,
+        right_most_page_number: right_most,
     };
 
     // Read cell pointers
-    let cell_offsets_start = header_offset + HEADER_LENGTH;
+    let cell_offsets_start = header_offset + header_length;
     let cell_pointers = (0..num_cells as usize)
         .map(|i| {
             u16::from_be_bytes([
@@ -287,6 +303,7 @@ fn read_page(file: &mut File, page_offset: u16, page_size: u16) -> Page {
         .collect();
 
     Page {
+        page_offset: page_offset,
         header: header,
         cell_pointers,
         raw_page: raw_page,
@@ -325,7 +342,7 @@ fn read_cell_btree_leaf(page: &Page, cell_offset: u16, num_cols: u8) -> TableBtr
         (Vec::with_capacity(num_cols as usize), current_offset),
         |(mut cols, offset), i| {
             let content_length =
-                content_length_from_serial_code(record_format_header.serial_types[i as usize]);
+                num_bytes_from_serial_code(record_format_header.serial_types[i as usize]);
             let end = offset + content_length as usize;
             cols.push(cell[offset..end].to_vec());
             (cols, end)
@@ -354,43 +371,24 @@ fn read_cell_btree_interior(page: &Page, cell_offset: u16) -> TableBtreeInterior
     }
 }
 
-fn read_cells(page: &Page, num_cols: u8) -> Vec<Cell> {
-    match page.header.page_type {
-        0x0d => (0..page.header.num_cells)
-            .map(|i| {
-                Cell::TableBtreeLeaf(read_cell_btree_leaf(
-                    &page,
-                    page.cell_pointers[i as usize],
-                    num_cols,
-                ))
-            })
-            .collect(),
+fn read_cells_table_btree_leaf(page: &Page, num_cols: u8) -> Vec<TableBtreeLeaf> {
+    (0..page.header.num_cells)
+        .map(|i| read_cell_btree_leaf(&page, page.cell_pointers[i as usize], num_cols))
+        .collect()
+}
 
-        0x05 => (0..page.header.num_cells)
-            .map(|i| {
-                Cell::TableBtreeInterior(read_cell_btree_interior(
-                    &page,
-                    page.cell_pointers[i as usize],
-                ))
-            })
-            .collect(),
-
-        _ => unreachable!("invalid page type: {}", page.header.page_type),
-    }
+fn read_cells_table_btree_interior(page: &Page) -> Vec<TableBtreeInterior> {
+    (0..page.header.num_cells)
+        .map(|i| read_cell_btree_interior(&page, page.cell_pointers[i as usize]))
+        .collect()
 }
 
 fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
     let page_size = read_page_size(file);
     let page = read_page(file, 0, page_size);
-    read_cells(&page, 5)
+    read_cells_table_btree_leaf(&page, 5)
         .into_iter()
-        .map(|cell| {
-            if let Cell::TableBtreeLeaf(leaf) = cell {
-                SqliteSchemaEntry::from_cell(&leaf)
-            } else {
-                unreachable!("first page should only contain leaf cells")
-            }
-        })
+        .map(|cell| SqliteSchemaEntry::from_cell(&cell))
         .collect()
 }
 
@@ -405,28 +403,59 @@ fn count_rows(file: &mut File, table: &Table) -> u16 {
     u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
 }
 
+fn select_rows_for_page(
+    file: &mut File,
+    table: &Table,
+    query: &SelectQuery,
+    page: &Page,
+) -> Vec<Row> {
+    match page.header.page_type {
+        PAGE_TYPE_TABLE_BTREE_LEAF => {
+            let col_idx = query
+                .condition
+                .as_ref()
+                .map(|cond| table.col_index_by_name(&cond.col_name));
+            read_cells_table_btree_leaf(page, table.col_names.len() as u8)
+                .into_iter()
+                .map(Row::from_cell)
+                .filter(|row| {
+                    if let Some(cond) = &query.condition {
+                        row.match_column(col_idx.unwrap(), &cond.value)
+                    } else {
+                        true
+                    }
+                })
+                .collect()
+        }
+
+        PAGE_TYPE_TABLE_BTREE_INTERIOR => {
+            let page_size = read_page_size(file);
+
+            let mut child_page_numbers: Vec<u16> = read_cells_table_btree_interior(page)
+                .into_iter()
+                .map(|interior| interior.left_child_page_number)
+                .collect();
+            child_page_numbers.push(page.header.right_most_page_number.unwrap());
+
+            child_page_numbers
+                .into_iter()
+                .map(|page_number| {
+                    let page = read_page(file, page_size * (page_number - 1), page_size);
+                    select_rows_for_page(file, table, query, &page)
+                })
+                .flatten()
+                .collect()
+        }
+
+        _ => unreachable!("invalid page type: {}", page.header.page_type),
+    }
+}
+
 fn select_rows(file: &mut File, table: &Table, query: &SelectQuery) -> Vec<Row> {
     // assume table only consists of 1 data page
     let page_size = read_page_size(file);
-    let data_page = read_page(file, table.rootpage_offset, page_size);
-    let cells = read_cells(&data_page, table.col_names.len() as u8);
-
-    let col_idx = query
-        .condition
-        .as_ref()
-        .map(|cond| table.col_index_by_name(&cond.col_name));
-
-    cells
-        .into_iter()
-        .map(Row::from_cell)
-        .filter(|row| {
-            if let Some(cond) = &query.condition {
-                row.match_column(col_idx.unwrap(), &cond.value)
-            } else {
-                true
-            }
-        })
-        .collect()
+    let page = read_page(file, table.rootpage_offset, page_size);
+    select_rows_for_page(file, table, query, &page)
 }
 
 fn handle_query(file: &mut File, table: &Table, query: &SelectQuery) {
@@ -516,6 +545,14 @@ mod tests {
         let input = [0x81, 0x05];
         let (value, _, rest) = read_next_be_varint(&input);
         assert_eq!(value, 133);
+        assert_eq!(rest, &[]);
+    }
+
+    #[test]
+    fn test_read_next_be_varint_two_bytes_specific() {
+        let input = [0x0f, 0xee, 0x00];
+        let (value, _, rest) = read_next_be_varint(&input);
+        assert_eq!(value, 4078);
         assert_eq!(rest, &[]);
     }
 
