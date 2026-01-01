@@ -71,9 +71,15 @@ impl SqliteSchemaEntry {
     }
 }
 
+struct Column {
+    name: String,
+    is_primary_key: bool,
+}
+
 struct Table {
     tbl_name: String,
-    col_names: Vec<String>,
+    columns: Vec<Column>,
+    primary_key_col_index: usize,
     rootpage: u16,
 }
 
@@ -81,13 +87,22 @@ impl Table {
     fn new(tbl_name: &str, sql: &str, rootpage: u16) -> Table {
         let open_brace = sql.find('(').unwrap();
         let close_brace = sql.find(')').unwrap();
-        let col_names = sql[open_brace + 1..close_brace]
+        let columns: Vec<Column> = sql[open_brace + 1..close_brace]
             .split(',')
-            .map(|part| part.split_whitespace().next().unwrap().to_string())
+            .map(|part| {
+                let name = part.split_whitespace().next().unwrap().to_string();
+                let is_primary_key = part.to_uppercase().contains("PRIMARY KEY");
+                Column {
+                    name: name,
+                    is_primary_key: is_primary_key,
+                }
+            })
             .collect();
+        let primary_key_col_index = columns.iter().position(|col| col.is_primary_key).unwrap();
         Table {
             tbl_name: tbl_name.to_string(),
-            col_names,
+            columns: columns,
+            primary_key_col_index: primary_key_col_index,
             rootpage: rootpage,
         }
     }
@@ -100,9 +115,9 @@ impl Table {
     }
 
     fn col_index_by_name(&self, col_name: &str) -> usize {
-        self.col_names
+        self.columns
             .iter()
-            .position(|name| name == col_name)
+            .position(|col| col.name == col_name)
             .expect(&format!(
                 "Column '{}' not found in table '{}'",
                 col_name, self.tbl_name
@@ -111,17 +126,15 @@ impl Table {
 }
 
 struct Row {
+    rowid: u16,
     serial_types: Vec<u16>,   // serial type of each column
     col_values: Vec<Vec<u8>>, // value of each column, in bytes
 }
 
 impl Row {
     fn from_cell(cell: TableBtreeLeaf) -> Row {
-        // println!(
-        //     "serial_types: {:?}, raw_columns: {:?}",
-        //     cell.record_format.header.serial_types, cell.record_format.raw_columns
-        // );
         Row {
+            rowid: cell.rowid,
             serial_types: cell.record_format.header.serial_types,
             col_values: cell.record_format.raw_columns,
         }
@@ -147,10 +160,13 @@ impl Row {
         }
     }
 
-    fn output_format(&self, columns: &[usize]) -> String {
+    fn output_format(&self, columns: &[usize], primary_key_col_index: usize) -> String {
         let result = columns
             .iter()
             .map(|&col_idx| {
+                if col_idx == primary_key_col_index {
+                    return self.rowid.to_string();
+                }
                 let col_value = &self.col_values[col_idx];
                 let serial_type = self.serial_types[col_idx];
                 Row::value_to_string(serial_type, col_value)
@@ -475,7 +491,7 @@ fn handle_query(file: &mut File, table: &Table, query: &SelectQuery) {
         let col_indices = table.col_indices_by_name(&query.columns);
         let result = rows
             .iter()
-            .map(|row| row.output_format(&col_indices))
+            .map(|row| row.output_format(&col_indices, table.primary_key_col_index))
             .collect::<Vec<String>>()
             .join("\n");
         println!("{}", result);
