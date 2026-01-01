@@ -18,7 +18,7 @@ struct PageHeader {
 }
 
 struct Page {
-    page_offset: u16,
+    page_number: u16,
     header: PageHeader,
     cell_pointers: Vec<u16>,
     raw_page: Vec<u8>,
@@ -58,6 +58,7 @@ impl SqliteSchemaEntry {
         let obj_type = String::from_utf8(cell.record_format.raw_columns[0].clone()).unwrap();
         let name = String::from_utf8(cell.record_format.raw_columns[1].clone()).unwrap();
         let tbl_name = String::from_utf8(cell.record_format.raw_columns[2].clone()).unwrap();
+        // TODO: fix this
         let rootpage = cell.record_format.raw_columns[3][0] as u16;
         let sql = String::from_utf8(cell.record_format.raw_columns[4].clone()).unwrap();
         SqliteSchemaEntry {
@@ -73,11 +74,11 @@ impl SqliteSchemaEntry {
 struct Table {
     tbl_name: String,
     col_names: Vec<String>,
-    rootpage_offset: u16,
+    rootpage: u16,
 }
 
 impl Table {
-    fn new(tbl_name: &str, sql: &str, offset: u16) -> Table {
+    fn new(tbl_name: &str, sql: &str, rootpage: u16) -> Table {
         let open_brace = sql.find('(').unwrap();
         let close_brace = sql.find(')').unwrap();
         let col_names = sql[open_brace + 1..close_brace]
@@ -87,7 +88,7 @@ impl Table {
         Table {
             tbl_name: tbl_name.to_string(),
             col_names,
-            rootpage_offset: offset,
+            rootpage: rootpage,
         }
     }
 
@@ -116,6 +117,10 @@ struct Row {
 
 impl Row {
     fn from_cell(cell: TableBtreeLeaf) -> Row {
+        // println!(
+        //     "serial_types: {:?}, raw_columns: {:?}",
+        //     cell.record_format.header.serial_types, cell.record_format.raw_columns
+        // );
         Row {
             serial_types: cell.record_format.header.serial_types,
             col_values: cell.record_format.raw_columns,
@@ -156,6 +161,9 @@ impl Row {
     }
 
     fn match_column(&self, col_idx: usize, value: &str) -> bool {
+        if col_idx >= self.col_values.len() {
+            return false;
+        }
         let col_value = &self.col_values[col_idx];
         let serial_type = self.serial_types[col_idx];
         Row::value_to_string(serial_type, col_value) == value
@@ -257,10 +265,11 @@ fn read_page_size(file: &mut File) -> u16 {
     u16::from_be_bytes([header[16], header[17]])
 }
 
-fn read_page(file: &mut File, page_offset: u16, page_size: u16) -> Page {
-    let is_first_page = page_offset == 0;
+fn read_page(file: &mut File, page_number: u16, page_size: u16) -> Page {
+    let is_first_page = page_number == 1;
 
     let mut raw_page: Vec<u8> = vec![0; page_size as usize];
+    let page_offset: u64 = (page_number - 1) as u64 * page_size as u64;
     file.read_exact_at(&mut raw_page, page_offset as u64)
         .unwrap();
 
@@ -303,14 +312,14 @@ fn read_page(file: &mut File, page_offset: u16, page_size: u16) -> Page {
         .collect();
 
     Page {
-        page_offset: page_offset,
+        page_number: page_number,
         header: header,
         cell_pointers,
         raw_page: raw_page,
     }
 }
 
-fn read_cell_btree_leaf(page: &Page, cell_offset: u16, num_cols: u8) -> TableBtreeLeaf {
+fn read_cell_btree_leaf(page: &Page, cell_offset: u16) -> TableBtreeLeaf {
     let cell = &page.raw_page[cell_offset as usize..];
     let mut current_offset: usize = 0;
 
@@ -321,21 +330,21 @@ fn read_cell_btree_leaf(page: &Page, cell_offset: u16, num_cols: u8) -> TableBtr
     current_offset += read;
 
     let (record_format_header_size, read, _) = read_next_be_varint(&cell[current_offset..]);
+    let header_offset_end = current_offset + record_format_header_size as usize;
     current_offset += read;
 
-    let (serial_types, new_offset) = (0..num_cols).fold(
-        (Vec::with_capacity(num_cols as usize), current_offset),
-        |(mut types, offset), _| {
-            let (serial_type, read, _) = read_next_be_varint(&cell[offset..]);
-            types.push(serial_type);
-            (types, offset + read)
-        },
-    );
-    current_offset = new_offset;
+    let mut serial_types: Vec<u16> = Vec::new();
+    let mut num_cols = 0;
+    while current_offset < header_offset_end {
+        let (serial_type, read, _) = read_next_be_varint(&cell[current_offset..]);
+        serial_types.push(serial_type);
+        current_offset += read;
+        num_cols += 1;
+    }
 
     let record_format_header = RecordFormatHeader {
         header_size: record_format_header_size,
-        serial_types,
+        serial_types: serial_types,
     };
 
     let (raw_columns, _) = (0..num_cols).fold(
@@ -371,9 +380,9 @@ fn read_cell_btree_interior(page: &Page, cell_offset: u16) -> TableBtreeInterior
     }
 }
 
-fn read_cells_table_btree_leaf(page: &Page, num_cols: u8) -> Vec<TableBtreeLeaf> {
+fn read_cells_table_btree_leaf(page: &Page) -> Vec<TableBtreeLeaf> {
     (0..page.header.num_cells)
-        .map(|i| read_cell_btree_leaf(&page, page.cell_pointers[i as usize], num_cols))
+        .map(|i| read_cell_btree_leaf(&page, page.cell_pointers[i as usize]))
         .collect()
 }
 
@@ -385,19 +394,19 @@ fn read_cells_table_btree_interior(page: &Page) -> Vec<TableBtreeInterior> {
 
 fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
     let page_size = read_page_size(file);
-    let page = read_page(file, 0, page_size);
-    read_cells_table_btree_leaf(&page, 5)
+    let page = read_page(file, 1, page_size);
+    read_cells_table_btree_leaf(&page)
         .into_iter()
         .map(|cell| SqliteSchemaEntry::from_cell(&cell))
         .collect()
 }
 
 fn count_rows(file: &mut File, table: &Table) -> u16 {
-    // assume table only consists of 1 data page
-
+    let page_size = read_page_size(file);
+    let rootpage_offset = (table.rootpage - 1) as u64 * page_size as u64;
     // assume 8-bytes
     let mut rootpage_header: [u8; 8] = [0; 8];
-    file.read_exact_at(&mut rootpage_header, table.rootpage_offset as u64)
+    file.read_exact_at(&mut rootpage_header, rootpage_offset)
         .unwrap();
     // number of cells is number of rows
     u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
@@ -415,7 +424,7 @@ fn select_rows_for_page(
                 .condition
                 .as_ref()
                 .map(|cond| table.col_index_by_name(&cond.col_name));
-            read_cells_table_btree_leaf(page, table.col_names.len() as u8)
+            read_cells_table_btree_leaf(page)
                 .into_iter()
                 .map(Row::from_cell)
                 .filter(|row| {
@@ -440,7 +449,7 @@ fn select_rows_for_page(
             child_page_numbers
                 .into_iter()
                 .map(|page_number| {
-                    let page = read_page(file, page_size * (page_number - 1), page_size);
+                    let page = read_page(file, page_number, page_size);
                     select_rows_for_page(file, table, query, &page)
                 })
                 .flatten()
@@ -454,7 +463,7 @@ fn select_rows_for_page(
 fn select_rows(file: &mut File, table: &Table, query: &SelectQuery) -> Vec<Row> {
     // assume table only consists of 1 data page
     let page_size = read_page_size(file);
-    let page = read_page(file, table.rootpage_offset, page_size);
+    let page = read_page(file, table.rootpage, page_size);
     select_rows_for_page(file, table, query, &page)
 }
 
@@ -517,9 +526,7 @@ fn main() -> Result<()> {
                 .iter()
                 .find(|&entry| entry.tbl_name == query.tbl_name)
                 .unwrap();
-            let page_size = read_page_size(&mut file);
-            let table_rootpage_offset = (entry.rootpage - 1) * page_size;
-            let table = Table::new(&entry.tbl_name, &entry.sql, table_rootpage_offset);
+            let table = Table::new(&entry.tbl_name, &entry.sql, entry.rootpage);
             handle_query(&mut file, &table, &query);
         }
     }
