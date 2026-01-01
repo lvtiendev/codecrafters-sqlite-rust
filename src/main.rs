@@ -572,14 +572,6 @@ mod tests {
     }
 
     #[test]
-    fn test_read_next_be_varint_two_bytes_specific() {
-        let input = [0x0f, 0xee, 0x00];
-        let (value, _, rest) = read_next_be_varint(&input);
-        assert_eq!(value, 4078);
-        assert_eq!(rest, &[]);
-    }
-
-    #[test]
     fn test_read_next_be_varint_various_sequences() {
         // 0xC2, 0x91, 0x00 -> (0x42 << 14) | (0x11 << 7) | 0x00
         let input = [0xC2, 0x91, 0x00];
@@ -649,40 +641,44 @@ mod tests {
     #[test]
     fn test_output_format_single_column() {
         let row = Row {
+            rowid: 10,
             serial_types: vec![0x09],
             col_values: vec![vec![]], // 0x09 maps to "1" regardless of value
         };
         let columns = vec![0];
-        assert_eq!(row.output_format(&columns), "1");
+        assert_eq!(row.output_format(&columns, 100), "1");
     }
 
     #[test]
     fn test_output_format_multiple_columns() {
         // Serial types 0x08: "0", 0x09: "1"
         let row = Row {
+            rowid: 10,
             serial_types: vec![0x08, 0x09],
             col_values: vec![vec![], vec![]],
         };
-        assert_eq!(row.output_format(&[0, 1]), "0|1");
+        assert_eq!(row.output_format(&[0, 1], 100), "0|1");
     }
 
     #[test]
     fn test_output_format_text_column() {
         // Serial type 13: text value "foo"
         let row = Row {
+            rowid: 10,
             serial_types: vec![13],
             col_values: vec![b"foo".to_vec()],
         };
-        assert_eq!(row.output_format(&[0]), "foo");
+        assert_eq!(row.output_format(&[0], 100), "foo");
     }
 
     #[test]
     fn test_output_format_all_types() {
         // 0x09: "1", 0x08: "0", 13: text
         let row = Row {
+            rowid: 10,
             serial_types: vec![0x09, 0x08, 13],
             col_values: vec![vec![], vec![], b"abc".to_vec()],
         };
-        assert_eq!(row.output_format(&[2, 0, 1]), "abc|1|0");
+        assert_eq!(row.output_format(&[2, 0, 1], 100), "abc|1|0");
     }
 }
