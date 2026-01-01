@@ -514,7 +514,7 @@ fn main() -> Result<()> {
         ".dbinfo" => {
             let mut file = File::open(db_path)?;
             let page_size = read_page_size(&mut file);
-            let first_page = read_page(&mut file, 0, page_size);
+            let first_page = read_page(&mut file, 1, page_size);
 
             // You can use print statements as follows for debugging, they'll be visible when running tests.
             eprintln!("Logs from your program will appear here!");
