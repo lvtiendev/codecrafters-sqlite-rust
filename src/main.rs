@@ -1,7 +1,9 @@
 use anyhow::{Result, bail};
 use regex::Regex;
 use std::cmp;
+use std::collections::HashSet;
 use std::fs::File;
+use std::ops::Index;
 use std::os::unix::fs::FileExt;
 
 const FILE_HEADER_LENGTH: usize = 100;
@@ -58,7 +60,7 @@ struct Page {
 
 struct CellTableBtreeLeaf {
     num_of_bytes: u16,
-    rowid: u64,
+    row_id: u64,
     payload: RecordFormat,
 }
 
@@ -75,8 +77,8 @@ impl CellTableBtreeLeaf {
 
         let payload = RecordFormat::read(&cell[current_offset..]);
         CellTableBtreeLeaf {
-            num_of_bytes: num_of_bytes,
-            rowid: row_id as u64,
+            num_of_bytes: num_of_bytes as u16,
+            row_id: row_id as u64,
             payload: payload,
         }
     }
@@ -84,7 +86,7 @@ impl CellTableBtreeLeaf {
 
 struct CellTableBtreeInterior {
     left_child_page_number: u32,
-    integer_key: u16,
+    integer_key: u64,
 }
 
 impl CellTableBtreeInterior {
@@ -94,7 +96,7 @@ impl CellTableBtreeInterior {
         let (integer_key, _, _) = read_next_be_varint(&cell[4..]);
         CellTableBtreeInterior {
             left_child_page_number: left_child_page_number,
-            integer_key: integer_key,
+            integer_key: integer_key as u64,
         }
     }
 }
@@ -136,6 +138,7 @@ impl CellIndexBtreeInterior {
 
         let payload = RecordFormat::read(&cell[current_offset..]);
         let index_value = IndexValue::new(payload);
+
         CellIndexBtreeInterior {
             left_child_page_number: left_child_page_number,
             index_value: index_value,
@@ -162,17 +165,17 @@ impl RecordFormat {
         let mut num_cols = 0;
         while current_offset < (header_size as usize) {
             let (serial_type, read, _) = read_next_be_varint(&data[current_offset..]);
-            serial_types.push(serial_type);
+            serial_types.push(serial_type as u16);
             current_offset += read;
             num_cols += 1;
         }
 
         let record_format_header = RecordFormatHeader {
-            header_size: header_size,
+            header_size: header_size as u16,
             serial_types: serial_types,
         };
 
-        let (raw_columns, current_offset) = (0..num_cols).fold(
+        let (raw_columns, _) = (0..num_cols).fold(
             (Vec::with_capacity(num_cols as usize), current_offset),
             |(mut cols, offset), i| {
                 let content_length =
@@ -261,7 +264,7 @@ impl TableIndex {
 }
 
 struct Row {
-    rowid: u64,
+    row_id: u64,
     serial_types: Vec<u16>,   // serial type of each column
     col_values: Vec<Vec<u8>>, // value of each column, in bytes
 }
@@ -269,7 +272,7 @@ struct Row {
 impl Row {
     fn from_cell(cell: CellTableBtreeLeaf) -> Row {
         Row {
-            rowid: cell.rowid,
+            row_id: cell.row_id,
             serial_types: cell.payload.header.serial_types,
             col_values: cell.payload.raw_columns,
         }
@@ -283,7 +286,8 @@ impl Row {
         match serial_type {
             0x00 => String::from("NULL"),
             0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 => {
-                i64::from_be_bytes(value.try_into().unwrap()).to_string()
+                // TODO: Support negative numbers
+                IndexValue::value_to_row_id(serial_type, value).to_string()
             }
             0x07 => {
                 let float = f64::from_be_bytes(value.try_into().unwrap());
@@ -300,7 +304,7 @@ impl Row {
             .iter()
             .map(|&col| {
                 if col.is_primary_key {
-                    return self.rowid.to_string();
+                    return self.row_id.to_string();
                 }
                 let col_value = &self.col_values[col.order];
                 let serial_type = self.serial_types[col.order];
@@ -319,7 +323,7 @@ impl Row {
 }
 
 struct IndexValue {
-    rowid: u64,
+    row_id: u64,
     value_as_string: String,
 }
 
@@ -328,15 +332,17 @@ impl IndexValue {
         // only support one STRING column followed by rowid for now
         let col_serial_type = payload.header.serial_types[0];
         let col_value = &payload.raw_columns[0];
-        let rowid_serial_type = payload.header.serial_types[1];
-        let rowid_value = &payload.raw_columns[1];
+        let row_id_serial_type = payload.header.serial_types[1];
+        let row_id_value = &payload.raw_columns[1];
+        let row_id = IndexValue::value_to_row_id(row_id_serial_type, row_id_value);
+
         IndexValue {
-            rowid: IndexValue::value_to_rowid(rowid_serial_type, rowid_value),
+            row_id: row_id,
             value_as_string: Row::value_to_string(col_serial_type, col_value),
         }
     }
 
-    fn value_to_rowid(serial_type: u16, value: &[u8]) -> u64 {
+    fn value_to_row_id(serial_type: u16, value: &[u8]) -> u64 {
         match serial_type {
             0x01 => u8::from_be_bytes(value.try_into().unwrap()) as u64,
             0x02 => u16::from_be_bytes(value.try_into().unwrap()) as u64,
@@ -355,7 +361,7 @@ impl IndexValue {
             }
             0x08 => 0,
             0x09 => 1,
-            _ => unreachable!("invalid serial type: {} for rowid", serial_type),
+            _ => unreachable!("invalid serial type: {} for row_id", serial_type),
         }
     }
 }
@@ -452,18 +458,18 @@ impl SelectQuery {
 
 /// Read the next big-endian varint from `data`.
 /// Return the value, and number of bytes read and remaining slice.
-fn read_next_be_varint(data: &[u8]) -> (u16, usize, &[u8]) {
+fn read_next_be_varint(data: &[u8]) -> (i64, usize, &[u8]) {
     let length = data.len();
-    let mut result: u16 = 0;
+    let mut result: u64 = 0;
     for i in 0..length {
-        let current = data[i] as u16;
+        let current = data[i] as u64;
         result = (result << 7) | (current & 0x7f);
         if (current & 0x80) == 0 {
-            return (result, i + 1, &data[i + 1..]);
+            return (result as i64, i + 1, &data[i + 1..]);
         }
     }
     // should not reach here
-    (result, length, &[] as &[u8])
+    (result as i64, length, &[] as &[u8])
 }
 
 fn num_bytes_from_serial_code(code: u16) -> u16 {
@@ -589,7 +595,7 @@ fn count_rows(file: &mut File, database: &Database, table: &Table) -> u16 {
     u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
 }
 
-fn scan_rows_for_page(
+fn scan_rows_by_query_for_page(
     file: &mut File,
     database: &Database,
     table: &Table,
@@ -626,7 +632,7 @@ fn scan_rows_for_page(
                 .into_iter()
                 .map(|page_number| {
                     let page = read_page(file, page_number, database.page_size);
-                    scan_rows_for_page(file, database, table, query, &page)
+                    scan_rows_by_query_for_page(file, database, table, query, &page)
                 })
                 .flatten()
                 .collect()
@@ -636,9 +642,14 @@ fn scan_rows_for_page(
     }
 }
 
-fn scan_rows(file: &mut File, database: &Database, table: &Table, query: &SelectQuery) -> Vec<Row> {
+fn scan_rows_by_query(
+    file: &mut File,
+    database: &Database,
+    table: &Table,
+    query: &SelectQuery,
+) -> Vec<Row> {
     let page = read_page(file, table.rootpage, database.page_size);
-    scan_rows_for_page(file, database, table, query, &page)
+    scan_rows_by_query_for_page(file, database, table, query, &page)
 }
 
 fn row_ids_for_index_page(
@@ -650,20 +661,13 @@ fn row_ids_for_index_page(
 ) -> Vec<u64> {
     match page.header.page_type {
         PAGE_TYPE_INDEX_BTREE_LEAF => {
-            println!(
-                "checking index btree leaf page number: {:?}",
-                page.page_number
-            );
             let cells = read_cells_index_btree_leaf(page);
             let row_ids = cells
                 .into_iter()
                 .filter(|c| c.index_value.value_as_string == cond.value)
-                .map(|c| c.index_value.rowid)
+                .map(|c| c.index_value.row_id)
                 .collect();
-            println!(
-                "page number: {:?}, row_ids: {:?}",
-                page.page_number, row_ids
-            );
+
             row_ids
         }
 
@@ -671,94 +675,99 @@ fn row_ids_for_index_page(
             let right_most = page.header.right_most_page_number.unwrap();
             let cells = read_cells_index_btree_interior(page);
 
-            println!(
-                "parent page number: {:?}, num_cells: {:?}, page.header.right_most_page_number: {:?}, cell_pointers: {:?}",
-                page.page_number,
-                page.header.num_cells,
-                page.header.right_most_page_number,
-                page.cell_pointers
-            );
-            cells.iter().for_each(|c| {
-                println!(
-                    "cell: {:?} {:?}",
-                    c.index_value.value_as_string, c.left_child_page_number
-                )
-            });
+            let chosen_cells: Vec<CellIndexBtreeInterior> = cells
+                .into_iter()
+                .filter(|c| c.index_value.value_as_string >= cond.value)
+                .collect();
 
-            let lower_idx = cells
+            let row_ids_from_chosen_cells: Vec<u64> = chosen_cells
                 .iter()
-                .position(|c| c.index_value.value_as_string >= cond.value);
+                .filter(|c| c.index_value.value_as_string == cond.value)
+                .map(|c| c.index_value.row_id)
+                .collect();
 
-            if lower_idx.is_none() {
-                return Vec::new();
-            }
+            let mut child_page_numbers: Vec<u32> = chosen_cells
+                .iter()
+                .map(|c| c.left_child_page_number)
+                .collect();
+            child_page_numbers.push(right_most);
 
-            let lower_idx = lower_idx.unwrap();
-            let index_value = &cells[lower_idx].index_value.value_as_string;
-
-            let upper_idx = cells.iter().position(|c| {
-                println!(
-                    "c: {:?}, index_value: {:?}",
-                    c.index_value.value_as_string, index_value
-                );
-                &c.index_value.value_as_string > index_value
-            });
-
-            let child_page_numbers: Vec<u32> = if upper_idx.is_none() {
-                let chosen_cells = &cells[lower_idx..];
-                chosen_cells.iter().for_each(|c| {
-                    println!(
-                        "chosen_cell: {:?} {:?}",
-                        c.index_value.value_as_string, c.left_child_page_number
-                    )
-                });
-                let mut page_numbers: Vec<u32> = cells[lower_idx..]
-                    .iter()
-                    .map(|c| c.left_child_page_number)
-                    .collect();
-                page_numbers.push(right_most);
-                page_numbers
-            } else {
-                let chosen_cells = &cells[lower_idx..upper_idx.unwrap()];
-                chosen_cells.iter().for_each(|c| {
-                    println!(
-                        "chosen_cell: {:?} {:?}",
-                        c.index_value.value_as_string, c.left_child_page_number
-                    )
-                });
-                cells[lower_idx..cmp::min(upper_idx.unwrap() + 1, cells.len())]
-                    .iter()
-                    .map(|c| c.left_child_page_number)
-                    .collect()
-            };
-
-            println!(
-                "parent_page_number: {:?}, pivot: {:?}, lower_idx: {:?}, upper_idx: {:?} child_page_numbers: {:?} ",
-                page.page_number, index_value, lower_idx, upper_idx, child_page_numbers
-            );
-
-            child_page_numbers
+            let mut row_ids: Vec<u64> = child_page_numbers
                 .into_iter()
                 .map(|page_number| {
                     let page = read_page(file, page_number, database.page_size);
                     row_ids_for_index_page(file, database, table, cond, &page)
                 })
                 .flatten()
-                .collect()
+                .collect();
+
+            row_ids.extend(row_ids_from_chosen_cells.iter());
+            row_ids
         }
 
         _ => unreachable!("invalid page type: {}", page.header.page_type),
     }
 }
 
-fn filter_rows_by_row_ids(
+fn filter_rows_by_row_ids_for_page(
     file: &mut File,
     database: &Database,
     table: &Table,
     page: &Page,
-    row_ids: Vec<u16>,
+    row_ids: &[u64],
 ) -> Vec<Row> {
-    Vec::new()
+    match page.header.page_type {
+        PAGE_TYPE_TABLE_BTREE_LEAF => {
+            let row_ids_set: HashSet<u64> = row_ids.iter().cloned().collect();
+            read_cells_table_btree_leaf(page)
+                .into_iter()
+                .filter(|cell| row_ids_set.contains(&cell.row_id))
+                .map(Row::from_cell)
+                .collect()
+        }
+
+        PAGE_TYPE_TABLE_BTREE_INTERIOR => {
+            let mut rows: Vec<Row> = Vec::new();
+            let mut candidates = row_ids.to_vec();
+
+            let cells = read_cells_table_btree_interior(page);
+            cells.into_iter().for_each(|cell| {
+                let key = cell.integer_key;
+                let (current_row_ids, next_row_ids): (Vec<u64>, Vec<u64>) =
+                    candidates.iter().partition(|&&id| id <= key);
+                candidates = next_row_ids;
+                if !current_row_ids.is_empty() {
+                    let page = read_page(file, cell.left_child_page_number, database.page_size);
+                    rows.extend(filter_rows_by_row_ids_for_page(
+                        file,
+                        database,
+                        table,
+                        &page,
+                        &current_row_ids,
+                    ));
+                }
+            });
+
+            if !candidates.is_empty() {
+                let page = read_page(
+                    file,
+                    page.header.right_most_page_number.unwrap(),
+                    database.page_size,
+                );
+                rows.extend(filter_rows_by_row_ids_for_page(
+                    file,
+                    database,
+                    table,
+                    &page,
+                    &candidates,
+                ));
+            }
+
+            rows
+        }
+
+        _ => unreachable!("invalid page type: {}", page.header.page_type),
+    }
 }
 
 fn filter_rows(
@@ -769,17 +778,18 @@ fn filter_rows(
     index: &TableIndex,
 ) -> Vec<Row> {
     let index_page = read_page(file, index.rootpage, database.page_size);
-    let row_ids = row_ids_for_index_page(
+
+    let mut row_ids = row_ids_for_index_page(
         file,
         database,
         table,
         query.condition.as_ref().unwrap(),
         &index_page,
     );
-    println!("row_ids: {:?}", row_ids);
-    Vec::new()
-    // let data_page = read_page(file, table.rootpage, database.page_size);
-    // filter_rows_by_row_ids(file, database, table, &data_page, row_ids)
+    row_ids.sort();
+
+    let data_page = read_page(file, table.rootpage, database.page_size);
+    filter_rows_by_row_ids_for_page(file, database, table, &data_page, &row_ids)
 }
 
 fn scan_or_filter_rows(
@@ -794,7 +804,7 @@ fn scan_or_filter_rows(
             return filter_rows(file, database, table, query, &index);
         }
     }
-    scan_rows(file, database, table, query)
+    scan_rows_by_query(file, database, table, query)
 }
 
 fn handle_query(file: &mut File, database: &Database, table: &Table, query: &SelectQuery) {
@@ -952,7 +962,7 @@ mod tests {
     #[test]
     fn test_output_format_single_column() {
         let row = Row {
-            rowid: 10,
+            row_id: 10,
             serial_types: vec![0x09],
             col_values: vec![vec![]], // 0x09 maps to "1" regardless of value
         };
@@ -964,7 +974,7 @@ mod tests {
     fn test_output_format_multiple_columns() {
         // Serial types 0x08: "0", 0x09: "1"
         let row = Row {
-            rowid: 10,
+            row_id: 10,
             serial_types: vec![0x08, 0x09],
             col_values: vec![vec![], vec![]],
         };
@@ -975,7 +985,7 @@ mod tests {
     fn test_output_format_text_column() {
         // Serial type 13: text value "foo"
         let row = Row {
-            rowid: 10,
+            row_id: 10,
             serial_types: vec![13],
             col_values: vec![b"foo".to_vec()],
         };
@@ -986,7 +996,7 @@ mod tests {
     fn test_output_format_all_types() {
         // 0x09: "1", 0x08: "0", 13: text
         let row = Row {
-            rowid: 10,
+            row_id: 10,
             serial_types: vec![0x09, 0x08, 13],
             col_values: vec![vec![], vec![], b"abc".to_vec()],
         };
