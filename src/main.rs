@@ -31,8 +31,10 @@ impl SqliteSchemaEntry {
         let obj_type = String::from_utf8(cell.payload.raw_columns[0].clone()).unwrap();
         let name = String::from_utf8(cell.payload.raw_columns[1].clone()).unwrap();
         let tbl_name = String::from_utf8(cell.payload.raw_columns[2].clone()).unwrap();
-        // TODO: fix this
-        let rootpage = cell.payload.raw_columns[3][0] as u32;
+        let rootpage_serial_type = cell.payload.header.serial_types[3];
+        let rootpage_serial_raw = cell.payload.raw_columns[3].clone();
+        let rootpage =
+            IndexValue::value_to_row_id(rootpage_serial_type, &rootpage_serial_raw) as u32;
         let sql = String::from_utf8(cell.payload.raw_columns[4].clone()).unwrap();
         SqliteSchemaEntry {
             obj_type,
