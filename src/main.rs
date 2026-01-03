@@ -1,38 +1,146 @@
 use anyhow::{Result, bail};
 use regex::Regex;
+use std::cmp;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 const FILE_HEADER_LENGTH: usize = 100;
-const HEADER_LENGTH_BASE: usize = 8;
-const HEADER_LENGTH_RIGHT_MOST_PAGE_NUMBER: usize = 4;
+const PAGE_HEADER_LENGTH_BASE: usize = 8;
+const PAGE_HEADER_LENGTH_RIGHT_MOST_PAGE_NUMBER: usize = 4;
+
+const SCHEMA_OBJ_TYPE_TABLE: &str = "table";
+const SCHEMA_OBJ_TYPE_INDEX: &str = "index";
 
 const PAGE_TYPE_TABLE_BTREE_LEAF: u8 = 0x0d;
 const PAGE_TYPE_TABLE_BTREE_INTERIOR: u8 = 0x05;
+const PAGE_TYPE_INDEX_BTREE_LEAF: u8 = 0x0a;
+const PAGE_TYPE_INDEX_BTREE_INTERIOR: u8 = 0x02;
+
+struct SqliteSchemaEntry {
+    obj_type: String, // because `type` is a Rust keyword
+    name: String,
+    tbl_name: String,
+    rootpage: u32,
+    sql: String,
+}
+
+impl SqliteSchemaEntry {
+    fn from_cell(cell: &CellTableBtreeLeaf) -> SqliteSchemaEntry {
+        let obj_type = String::from_utf8(cell.payload.raw_columns[0].clone()).unwrap();
+        let name = String::from_utf8(cell.payload.raw_columns[1].clone()).unwrap();
+        let tbl_name = String::from_utf8(cell.payload.raw_columns[2].clone()).unwrap();
+        // TODO: fix this
+        let rootpage = cell.payload.raw_columns[3][0] as u32;
+        let sql = String::from_utf8(cell.payload.raw_columns[4].clone()).unwrap();
+        SqliteSchemaEntry {
+            obj_type,
+            name,
+            tbl_name,
+            rootpage,
+            sql,
+        }
+    }
+}
 
 struct PageHeader {
     page_type: u8,
     num_cells: u16,
     cell_content_offset: u16,
-    right_most_page_number: Option<u16>,
+    right_most_page_number: Option<u32>,
 }
 
 struct Page {
-    page_number: u16,
+    page_number: u32,
     header: PageHeader,
     cell_pointers: Vec<u16>,
     raw_page: Vec<u8>,
 }
 
-struct TableBtreeLeaf {
+struct CellTableBtreeLeaf {
     num_of_bytes: u16,
-    rowid: u16,
-    record_format: RecordFormat,
+    rowid: u64,
+    payload: RecordFormat,
 }
 
-struct TableBtreeInterior {
-    left_child_page_number: u16,
+impl CellTableBtreeLeaf {
+    fn read(page: &Page, cell_offset: u16) -> CellTableBtreeLeaf {
+        let cell = &page.raw_page[cell_offset as usize..];
+        let mut current_offset: usize = 0;
+
+        let (num_of_bytes, read, _) = read_next_be_varint(&cell[current_offset..]);
+        current_offset += read;
+
+        let (row_id, read, _) = read_next_be_varint(&cell[current_offset..]);
+        current_offset += read;
+
+        let payload = RecordFormat::read(&cell[current_offset..]);
+        CellTableBtreeLeaf {
+            num_of_bytes: num_of_bytes,
+            rowid: row_id as u64,
+            payload: payload,
+        }
+    }
+}
+
+struct CellTableBtreeInterior {
+    left_child_page_number: u32,
     integer_key: u16,
+}
+
+impl CellTableBtreeInterior {
+    fn read(page: &Page, cell_offset: u16) -> CellTableBtreeInterior {
+        let cell = &page.raw_page[cell_offset as usize..];
+        let left_child_page_number = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
+        let (integer_key, _, _) = read_next_be_varint(&cell[4..]);
+        CellTableBtreeInterior {
+            left_child_page_number: left_child_page_number,
+            integer_key: integer_key,
+        }
+    }
+}
+
+struct CellIndexBtreeLeaf {
+    index_value: IndexValue,
+}
+
+impl CellIndexBtreeLeaf {
+    fn read(page: &Page, cell_offset: u16) -> CellIndexBtreeLeaf {
+        let cell = &page.raw_page[cell_offset as usize..];
+        let mut current_offset: usize = 0;
+
+        let (_, read, _) = read_next_be_varint(&cell[current_offset..]);
+        current_offset += read;
+
+        let payload = RecordFormat::read(&cell[current_offset..]);
+        let index_value = IndexValue::new(payload);
+
+        CellIndexBtreeLeaf {
+            index_value: index_value,
+        }
+    }
+}
+
+struct CellIndexBtreeInterior {
+    left_child_page_number: u32,
+    index_value: IndexValue,
+}
+
+impl CellIndexBtreeInterior {
+    fn read(page: &Page, cell_offset: u16) -> CellIndexBtreeInterior {
+        let cell = &page.raw_page[cell_offset as usize..];
+        let left_child_page_number = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
+
+        let mut current_offset = 4;
+        let (_, read, _) = read_next_be_varint(&cell[current_offset..]);
+        current_offset += read;
+
+        let payload = RecordFormat::read(&cell[current_offset..]);
+        let index_value = IndexValue::new(payload);
+        CellIndexBtreeInterior {
+            left_child_page_number: left_child_page_number,
+            index_value: index_value,
+        }
+    }
 }
 
 struct RecordFormatHeader {
@@ -45,98 +153,125 @@ struct RecordFormat {
     raw_columns: Vec<Vec<u8>>,
 }
 
-struct SqliteSchemaEntry {
-    obj_type: String, // because `type` is a Rust keyword
-    name: String,
-    tbl_name: String,
-    rootpage: u16,
-    sql: String,
-}
+impl RecordFormat {
+    fn read(data: &[u8]) -> RecordFormat {
+        let (header_size, read, _) = read_next_be_varint(data);
+        let mut current_offset = read;
 
-impl SqliteSchemaEntry {
-    fn from_cell(cell: &TableBtreeLeaf) -> SqliteSchemaEntry {
-        let obj_type = String::from_utf8(cell.record_format.raw_columns[0].clone()).unwrap();
-        let name = String::from_utf8(cell.record_format.raw_columns[1].clone()).unwrap();
-        let tbl_name = String::from_utf8(cell.record_format.raw_columns[2].clone()).unwrap();
-        // TODO: fix this
-        let rootpage = cell.record_format.raw_columns[3][0] as u16;
-        let sql = String::from_utf8(cell.record_format.raw_columns[4].clone()).unwrap();
-        SqliteSchemaEntry {
-            obj_type,
-            name,
-            tbl_name,
-            rootpage,
-            sql,
+        let mut serial_types: Vec<u16> = Vec::new();
+        let mut num_cols = 0;
+        while current_offset < (header_size as usize) {
+            let (serial_type, read, _) = read_next_be_varint(&data[current_offset..]);
+            serial_types.push(serial_type);
+            current_offset += read;
+            num_cols += 1;
+        }
+
+        let record_format_header = RecordFormatHeader {
+            header_size: header_size,
+            serial_types: serial_types,
+        };
+
+        let (raw_columns, current_offset) = (0..num_cols).fold(
+            (Vec::with_capacity(num_cols as usize), current_offset),
+            |(mut cols, offset), i| {
+                let content_length =
+                    num_bytes_from_serial_code(record_format_header.serial_types[i as usize]);
+                let end = offset + content_length as usize;
+                cols.push(data[offset..end].to_vec());
+                (cols, end)
+            },
+        );
+
+        RecordFormat {
+            header: record_format_header,
+            raw_columns: raw_columns,
         }
     }
 }
 
 struct Column {
     name: String,
+    order: usize,
     is_primary_key: bool,
 }
 
 struct Table {
     tbl_name: String,
     columns: Vec<Column>,
-    primary_key_col_index: usize,
-    rootpage: u16,
+    rootpage: u32,
 }
 
 impl Table {
-    fn new(tbl_name: &str, sql: &str, rootpage: u16) -> Table {
-        let open_brace = sql.find('(').unwrap();
-        let close_brace = sql.find(')').unwrap();
-        let columns: Vec<Column> = sql[open_brace + 1..close_brace]
+    fn new(entry: &SqliteSchemaEntry) -> Table {
+        let open_brace = entry.sql.find('(').unwrap();
+        let close_brace = entry.sql.find(')').unwrap();
+        let columns: Vec<Column> = entry.sql[open_brace + 1..close_brace]
             .split(',')
-            .map(|part| {
+            .enumerate()
+            .map(|(order, part)| {
                 let name = part.split_whitespace().next().unwrap().to_string();
                 let is_primary_key = part.to_uppercase().contains("PRIMARY KEY");
                 Column {
                     name: name,
+                    order: order,
                     is_primary_key: is_primary_key,
                 }
             })
             .collect();
-        let primary_key_col_index = columns.iter().position(|col| col.is_primary_key).unwrap();
         Table {
-            tbl_name: tbl_name.to_string(),
+            tbl_name: entry.tbl_name.clone(),
             columns: columns,
-            primary_key_col_index: primary_key_col_index,
-            rootpage: rootpage,
+            rootpage: entry.rootpage,
         }
     }
 
-    fn col_indices_by_name(&self, col_names: &Vec<String>) -> Vec<usize> {
+    fn columns_by_names(&self, col_names: &Vec<String>) -> Vec<&Column> {
         col_names
             .iter()
-            .map(|col| self.col_index_by_name(col))
+            .map(|col| self.column_by_name(col))
             .collect()
     }
 
-    fn col_index_by_name(&self, col_name: &str) -> usize {
+    fn column_by_name(&self, col_name: &str) -> &Column {
         self.columns
             .iter()
-            .position(|col| col.name == col_name)
-            .expect(&format!(
-                "Column '{}' not found in table '{}'",
-                col_name, self.tbl_name
-            ))
+            .find(|col| col.name == col_name)
+            .unwrap()
+    }
+}
+
+struct TableIndex {
+    tbl_name: String,
+    column: String,
+    rootpage: u32,
+}
+
+impl TableIndex {
+    fn new(entry: &SqliteSchemaEntry) -> TableIndex {
+        let open_brace = entry.sql.find('(').unwrap();
+        let close_brace = entry.sql.find(')').unwrap();
+        let column = entry.sql[open_brace + 1..close_brace].to_string();
+        TableIndex {
+            tbl_name: entry.tbl_name.clone(),
+            column: column,
+            rootpage: entry.rootpage,
+        }
     }
 }
 
 struct Row {
-    rowid: u16,
+    rowid: u64,
     serial_types: Vec<u16>,   // serial type of each column
     col_values: Vec<Vec<u8>>, // value of each column, in bytes
 }
 
 impl Row {
-    fn from_cell(cell: TableBtreeLeaf) -> Row {
+    fn from_cell(cell: CellTableBtreeLeaf) -> Row {
         Row {
             rowid: cell.rowid,
-            serial_types: cell.record_format.header.serial_types,
-            col_values: cell.record_format.raw_columns,
+            serial_types: cell.payload.header.serial_types,
+            col_values: cell.payload.raw_columns,
         }
     }
 
@@ -160,15 +295,15 @@ impl Row {
         }
     }
 
-    fn output_format(&self, columns: &[usize], primary_key_col_index: usize) -> String {
+    fn output_format(&self, columns: &Vec<&Column>) -> String {
         let result = columns
             .iter()
-            .map(|&col_idx| {
-                if col_idx == primary_key_col_index {
+            .map(|&col| {
+                if col.is_primary_key {
                     return self.rowid.to_string();
                 }
-                let col_value = &self.col_values[col_idx];
-                let serial_type = self.serial_types[col_idx];
+                let col_value = &self.col_values[col.order];
+                let serial_type = self.serial_types[col.order];
                 Row::value_to_string(serial_type, col_value)
             })
             .collect::<Vec<String>>()
@@ -176,13 +311,93 @@ impl Row {
         result.to_string()
     }
 
-    fn match_column(&self, col_idx: usize, value: &str) -> bool {
-        if col_idx >= self.col_values.len() {
-            return false;
-        }
-        let col_value = &self.col_values[col_idx];
-        let serial_type = self.serial_types[col_idx];
+    fn match_column(&self, col: &Column, value: &str) -> bool {
+        let col_value = &self.col_values[col.order];
+        let serial_type = self.serial_types[col.order];
         Row::value_to_string(serial_type, col_value) == value
+    }
+}
+
+struct IndexValue {
+    rowid: u64,
+    value_as_string: String,
+}
+
+impl IndexValue {
+    fn new(payload: RecordFormat) -> IndexValue {
+        // only support one STRING column followed by rowid for now
+        let col_serial_type = payload.header.serial_types[0];
+        let col_value = &payload.raw_columns[0];
+        let rowid_serial_type = payload.header.serial_types[1];
+        let rowid_value = &payload.raw_columns[1];
+        IndexValue {
+            rowid: IndexValue::value_to_rowid(rowid_serial_type, rowid_value),
+            value_as_string: Row::value_to_string(col_serial_type, col_value),
+        }
+    }
+
+    fn value_to_rowid(serial_type: u16, value: &[u8]) -> u64 {
+        match serial_type {
+            0x01 => u8::from_be_bytes(value.try_into().unwrap()) as u64,
+            0x02 => u16::from_be_bytes(value.try_into().unwrap()) as u64,
+            0x03 => {
+                // prepend 24 bits to 32 bits
+                let mut arr = [0u8; 4];
+                arr[1..].copy_from_slice(value);
+                u32::from_be_bytes(arr) as u64
+            }
+            0x04 => u32::from_be_bytes(value.try_into().unwrap()) as u64,
+            0x05 => {
+                // prepend 48 bits to 64 bits
+                let mut arr = [0u8; 8];
+                arr[2..].copy_from_slice(value);
+                u64::from_be_bytes(arr)
+            }
+            0x08 => 0,
+            0x09 => 1,
+            _ => unreachable!("invalid serial type: {} for rowid", serial_type),
+        }
+    }
+}
+
+struct Database {
+    schema_entries: Vec<SqliteSchemaEntry>,
+    page_size: u16,
+}
+
+impl Database {
+    fn new(file: &mut File) -> Database {
+        let page_size = read_page_size(file);
+        let page = read_page(file, 1, page_size);
+        let schema_entries = read_cells_table_btree_leaf(&page)
+            .into_iter()
+            .map(|cell| SqliteSchemaEntry::from_cell(&cell))
+            .collect();
+        Database {
+            schema_entries,
+            page_size,
+        }
+    }
+
+    fn table_by_name(&self, tbl_name: &str) -> Table {
+        let entry = self
+            .schema_entries
+            .iter()
+            .find(|&entry| entry.tbl_name == tbl_name)
+            .unwrap();
+        Table::new(&entry)
+    }
+
+    fn index_by_table(&self, tbl_name: &str, col_name: &str) -> Option<TableIndex> {
+        for entry in self.schema_entries.iter() {
+            if entry.obj_type == SCHEMA_OBJ_TYPE_INDEX && entry.tbl_name == tbl_name {
+                let index = TableIndex::new(&entry);
+                if index.column == col_name {
+                    return Some(index);
+                }
+            }
+        }
+        return None;
     }
 }
 
@@ -281,7 +496,7 @@ fn read_page_size(file: &mut File) -> u16 {
     u16::from_be_bytes([header[16], header[17]])
 }
 
-fn read_page(file: &mut File, page_number: u16, page_size: u16) -> Page {
+fn read_page(file: &mut File, page_number: u32, page_size: u16) -> Page {
     let is_first_page = page_number == 1;
 
     let mut raw_page: Vec<u8> = vec![0; page_size as usize];
@@ -293,19 +508,25 @@ fn read_page(file: &mut File, page_number: u16, page_size: u16) -> Page {
 
     // Read header, with optional right most page number
     let page_type = raw_page[header_offset];
-    let header_length = if page_type == PAGE_TYPE_TABLE_BTREE_INTERIOR {
-        HEADER_LENGTH_BASE + HEADER_LENGTH_RIGHT_MOST_PAGE_NUMBER
-    } else {
-        HEADER_LENGTH_BASE
+    let header_length = match page_type {
+        PAGE_TYPE_TABLE_BTREE_INTERIOR | PAGE_TYPE_INDEX_BTREE_INTERIOR => {
+            PAGE_HEADER_LENGTH_BASE + PAGE_HEADER_LENGTH_RIGHT_MOST_PAGE_NUMBER
+        }
+        PAGE_TYPE_TABLE_BTREE_LEAF | PAGE_TYPE_INDEX_BTREE_LEAF => PAGE_HEADER_LENGTH_BASE,
+        _ => unreachable!("invalid page type: {}", page_type),
     };
     let raw_header = &raw_page[header_offset..header_offset + header_length];
     let num_cells = u16::from_be_bytes([raw_header[3], raw_header[4]]);
     let cell_content_offset = u16::from_be_bytes([raw_header[5], raw_header[6]]);
-    let right_most = if page_type == PAGE_TYPE_TABLE_BTREE_INTERIOR {
-        Some(
-            u32::from_be_bytes([raw_header[8], raw_header[9], raw_header[10], raw_header[11]])
-                as u16,
-        )
+    let right_most = if page_type == PAGE_TYPE_TABLE_BTREE_INTERIOR
+        || page_type == PAGE_TYPE_INDEX_BTREE_INTERIOR
+    {
+        Some(u32::from_be_bytes([
+            raw_header[8],
+            raw_header[9],
+            raw_header[10],
+            raw_header[11],
+        ]))
     } else {
         None
     };
@@ -335,101 +556,42 @@ fn read_page(file: &mut File, page_number: u16, page_size: u16) -> Page {
     }
 }
 
-fn read_cell_btree_leaf(page: &Page, cell_offset: u16) -> TableBtreeLeaf {
-    let cell = &page.raw_page[cell_offset as usize..];
-    let mut current_offset: usize = 0;
-
-    let (num_of_bytes, read, _) = read_next_be_varint(&cell[current_offset..]);
-    current_offset += read;
-
-    let (row_id, read, _) = read_next_be_varint(&cell[current_offset..]);
-    current_offset += read;
-
-    let (record_format_header_size, read, _) = read_next_be_varint(&cell[current_offset..]);
-    let header_offset_end = current_offset + record_format_header_size as usize;
-    current_offset += read;
-
-    let mut serial_types: Vec<u16> = Vec::new();
-    let mut num_cols = 0;
-    while current_offset < header_offset_end {
-        let (serial_type, read, _) = read_next_be_varint(&cell[current_offset..]);
-        serial_types.push(serial_type);
-        current_offset += read;
-        num_cols += 1;
-    }
-
-    let record_format_header = RecordFormatHeader {
-        header_size: record_format_header_size,
-        serial_types: serial_types,
-    };
-
-    let (raw_columns, _) = (0..num_cols).fold(
-        (Vec::with_capacity(num_cols as usize), current_offset),
-        |(mut cols, offset), i| {
-            let content_length =
-                num_bytes_from_serial_code(record_format_header.serial_types[i as usize]);
-            let end = offset + content_length as usize;
-            cols.push(cell[offset..end].to_vec());
-            (cols, end)
-        },
-    );
-
-    let record_format = RecordFormat {
-        header: record_format_header,
-        raw_columns,
-    };
-
-    TableBtreeLeaf {
-        num_of_bytes: num_of_bytes,
-        rowid: row_id,
-        record_format,
-    }
-}
-
-fn read_cell_btree_interior(page: &Page, cell_offset: u16) -> TableBtreeInterior {
-    let cell = &page.raw_page[cell_offset as usize..];
-    let left_child_page_number = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]) as u16;
-    let (integer_key, _, _) = read_next_be_varint(&cell[4..]);
-    TableBtreeInterior {
-        left_child_page_number: left_child_page_number,
-        integer_key: integer_key,
-    }
-}
-
-fn read_cells_table_btree_leaf(page: &Page) -> Vec<TableBtreeLeaf> {
+fn read_cells_table_btree_leaf(page: &Page) -> Vec<CellTableBtreeLeaf> {
     (0..page.header.num_cells)
-        .map(|i| read_cell_btree_leaf(&page, page.cell_pointers[i as usize]))
+        .map(|i| CellTableBtreeLeaf::read(&page, page.cell_pointers[i as usize]))
         .collect()
 }
 
-fn read_cells_table_btree_interior(page: &Page) -> Vec<TableBtreeInterior> {
+fn read_cells_table_btree_interior(page: &Page) -> Vec<CellTableBtreeInterior> {
     (0..page.header.num_cells)
-        .map(|i| read_cell_btree_interior(&page, page.cell_pointers[i as usize]))
+        .map(|i| CellTableBtreeInterior::read(&page, page.cell_pointers[i as usize]))
         .collect()
 }
 
-fn read_all_schema_entries(file: &mut File) -> Vec<SqliteSchemaEntry> {
-    let page_size = read_page_size(file);
-    let page = read_page(file, 1, page_size);
-    read_cells_table_btree_leaf(&page)
-        .into_iter()
-        .map(|cell| SqliteSchemaEntry::from_cell(&cell))
+fn read_cells_index_btree_leaf(page: &Page) -> Vec<CellIndexBtreeLeaf> {
+    (0..page.header.num_cells)
+        .map(|i| CellIndexBtreeLeaf::read(&page, page.cell_pointers[i as usize]))
         .collect()
 }
 
-fn count_rows(file: &mut File, table: &Table) -> u16 {
-    let page_size = read_page_size(file);
-    let rootpage_offset = (table.rootpage - 1) as u64 * page_size as u64;
-    // assume 8-bytes
-    let mut rootpage_header: [u8; 8] = [0; 8];
+fn read_cells_index_btree_interior(page: &Page) -> Vec<CellIndexBtreeInterior> {
+    (0..page.header.num_cells)
+        .map(|i| CellIndexBtreeInterior::read(&page, page.cell_pointers[i as usize]))
+        .collect()
+}
+
+fn count_rows(file: &mut File, database: &Database, table: &Table) -> u16 {
+    let rootpage_offset = (table.rootpage - 1) as u64 * database.page_size as u64;
+    let mut rootpage_header: [u8; PAGE_HEADER_LENGTH_BASE] = [0; PAGE_HEADER_LENGTH_BASE];
     file.read_exact_at(&mut rootpage_header, rootpage_offset)
         .unwrap();
-    // number of cells is number of rows
+    // assuming this is a btree leaf page, number of cells is number of rows
     u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
 }
 
-fn select_rows_for_page(
+fn scan_rows_for_page(
     file: &mut File,
+    database: &Database,
     table: &Table,
     query: &SelectQuery,
     page: &Page,
@@ -439,7 +601,7 @@ fn select_rows_for_page(
             let col_idx = query
                 .condition
                 .as_ref()
-                .map(|cond| table.col_index_by_name(&cond.col_name));
+                .map(|cond| table.column_by_name(&cond.col_name));
             read_cells_table_btree_leaf(page)
                 .into_iter()
                 .map(Row::from_cell)
@@ -454,9 +616,7 @@ fn select_rows_for_page(
         }
 
         PAGE_TYPE_TABLE_BTREE_INTERIOR => {
-            let page_size = read_page_size(file);
-
-            let mut child_page_numbers: Vec<u16> = read_cells_table_btree_interior(page)
+            let mut child_page_numbers: Vec<u32> = read_cells_table_btree_interior(page)
                 .into_iter()
                 .map(|interior| interior.left_child_page_number)
                 .collect();
@@ -465,8 +625,8 @@ fn select_rows_for_page(
             child_page_numbers
                 .into_iter()
                 .map(|page_number| {
-                    let page = read_page(file, page_number, page_size);
-                    select_rows_for_page(file, table, query, &page)
+                    let page = read_page(file, page_number, database.page_size);
+                    scan_rows_for_page(file, database, table, query, &page)
                 })
                 .flatten()
                 .collect()
@@ -476,26 +636,180 @@ fn select_rows_for_page(
     }
 }
 
-fn select_rows(file: &mut File, table: &Table, query: &SelectQuery) -> Vec<Row> {
-    // assume table only consists of 1 data page
-    let page_size = read_page_size(file);
-    let page = read_page(file, table.rootpage, page_size);
-    select_rows_for_page(file, table, query, &page)
+fn scan_rows(file: &mut File, database: &Database, table: &Table, query: &SelectQuery) -> Vec<Row> {
+    let page = read_page(file, table.rootpage, database.page_size);
+    scan_rows_for_page(file, database, table, query, &page)
 }
 
-fn handle_query(file: &mut File, table: &Table, query: &SelectQuery) {
-    if query.is_count {
-        println!("{}", count_rows(file, table));
-    } else {
-        let rows = select_rows(file, table, query);
-        let col_indices = table.col_indices_by_name(&query.columns);
-        let result = rows
-            .iter()
-            .map(|row| row.output_format(&col_indices, table.primary_key_col_index))
-            .collect::<Vec<String>>()
-            .join("\n");
-        println!("{}", result);
+fn row_ids_for_index_page(
+    file: &mut File,
+    database: &Database,
+    table: &Table,
+    cond: &EqualCondition,
+    page: &Page,
+) -> Vec<u64> {
+    match page.header.page_type {
+        PAGE_TYPE_INDEX_BTREE_LEAF => {
+            println!(
+                "checking index btree leaf page number: {:?}",
+                page.page_number
+            );
+            let cells = read_cells_index_btree_leaf(page);
+            let row_ids = cells
+                .into_iter()
+                .filter(|c| c.index_value.value_as_string == cond.value)
+                .map(|c| c.index_value.rowid)
+                .collect();
+            println!(
+                "page number: {:?}, row_ids: {:?}",
+                page.page_number, row_ids
+            );
+            row_ids
+        }
+
+        PAGE_TYPE_INDEX_BTREE_INTERIOR => {
+            let right_most = page.header.right_most_page_number.unwrap();
+            let cells = read_cells_index_btree_interior(page);
+
+            println!(
+                "parent page number: {:?}, num_cells: {:?}, page.header.right_most_page_number: {:?}, cell_pointers: {:?}",
+                page.page_number,
+                page.header.num_cells,
+                page.header.right_most_page_number,
+                page.cell_pointers
+            );
+            cells.iter().for_each(|c| {
+                println!(
+                    "cell: {:?} {:?}",
+                    c.index_value.value_as_string, c.left_child_page_number
+                )
+            });
+
+            let lower_idx = cells
+                .iter()
+                .position(|c| c.index_value.value_as_string >= cond.value);
+
+            if lower_idx.is_none() {
+                return Vec::new();
+            }
+
+            let lower_idx = lower_idx.unwrap();
+            let index_value = &cells[lower_idx].index_value.value_as_string;
+
+            let upper_idx = cells.iter().position(|c| {
+                println!(
+                    "c: {:?}, index_value: {:?}",
+                    c.index_value.value_as_string, index_value
+                );
+                &c.index_value.value_as_string > index_value
+            });
+
+            let child_page_numbers: Vec<u32> = if upper_idx.is_none() {
+                let chosen_cells = &cells[lower_idx..];
+                chosen_cells.iter().for_each(|c| {
+                    println!(
+                        "chosen_cell: {:?} {:?}",
+                        c.index_value.value_as_string, c.left_child_page_number
+                    )
+                });
+                let mut page_numbers: Vec<u32> = cells[lower_idx..]
+                    .iter()
+                    .map(|c| c.left_child_page_number)
+                    .collect();
+                page_numbers.push(right_most);
+                page_numbers
+            } else {
+                let chosen_cells = &cells[lower_idx..upper_idx.unwrap()];
+                chosen_cells.iter().for_each(|c| {
+                    println!(
+                        "chosen_cell: {:?} {:?}",
+                        c.index_value.value_as_string, c.left_child_page_number
+                    )
+                });
+                cells[lower_idx..cmp::min(upper_idx.unwrap() + 1, cells.len())]
+                    .iter()
+                    .map(|c| c.left_child_page_number)
+                    .collect()
+            };
+
+            println!(
+                "parent_page_number: {:?}, pivot: {:?}, lower_idx: {:?}, upper_idx: {:?} child_page_numbers: {:?} ",
+                page.page_number, index_value, lower_idx, upper_idx, child_page_numbers
+            );
+
+            child_page_numbers
+                .into_iter()
+                .map(|page_number| {
+                    let page = read_page(file, page_number, database.page_size);
+                    row_ids_for_index_page(file, database, table, cond, &page)
+                })
+                .flatten()
+                .collect()
+        }
+
+        _ => unreachable!("invalid page type: {}", page.header.page_type),
     }
+}
+
+fn filter_rows_by_row_ids(
+    file: &mut File,
+    database: &Database,
+    table: &Table,
+    page: &Page,
+    row_ids: Vec<u16>,
+) -> Vec<Row> {
+    Vec::new()
+}
+
+fn filter_rows(
+    file: &mut File,
+    database: &Database,
+    table: &Table,
+    query: &SelectQuery,
+    index: &TableIndex,
+) -> Vec<Row> {
+    let index_page = read_page(file, index.rootpage, database.page_size);
+    let row_ids = row_ids_for_index_page(
+        file,
+        database,
+        table,
+        query.condition.as_ref().unwrap(),
+        &index_page,
+    );
+    println!("row_ids: {:?}", row_ids);
+    Vec::new()
+    // let data_page = read_page(file, table.rootpage, database.page_size);
+    // filter_rows_by_row_ids(file, database, table, &data_page, row_ids)
+}
+
+fn scan_or_filter_rows(
+    file: &mut File,
+    database: &Database,
+    table: &Table,
+    query: &SelectQuery,
+) -> Vec<Row> {
+    if let Some(cond) = &query.condition {
+        let index = database.index_by_table(&table.tbl_name, &cond.col_name);
+        if let Some(index) = index {
+            return filter_rows(file, database, table, query, &index);
+        }
+    }
+    scan_rows(file, database, table, query)
+}
+
+fn handle_query(file: &mut File, database: &Database, table: &Table, query: &SelectQuery) {
+    if query.is_count {
+        println!("{}", count_rows(file, database, table));
+        return;
+    }
+    let rows = scan_or_filter_rows(file, database, table, query);
+    let columns = table.columns_by_names(&query.columns);
+    let result = rows
+        .iter()
+        .map(|row| row.output_format(&columns))
+        .collect::<Vec<String>>()
+        .join("\n");
+    println!("{}", result);
 }
 
 fn main() -> Result<()> {
@@ -525,8 +839,9 @@ fn main() -> Result<()> {
 
         ".tables" => {
             let mut file = File::open(db_path)?;
-            let all_entries = read_all_schema_entries(&mut file);
-            let result = all_entries
+            let database = Database::new(&mut file);
+            let result = database
+                .schema_entries
                 .iter()
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<&str>>()
@@ -537,13 +852,9 @@ fn main() -> Result<()> {
         command => {
             let mut file = File::open(db_path)?;
             let query = SelectQuery::new(command);
-            let all_entries = read_all_schema_entries(&mut file);
-            let entry = all_entries
-                .iter()
-                .find(|&entry| entry.tbl_name == query.tbl_name)
-                .unwrap();
-            let table = Table::new(&entry.tbl_name, &entry.sql, entry.rootpage);
-            handle_query(&mut file, &table, &query);
+            let database = Database::new(&mut file);
+            let table = database.table_by_name(&query.tbl_name);
+            handle_query(&mut file, &database, &table, &query);
         }
     }
 
