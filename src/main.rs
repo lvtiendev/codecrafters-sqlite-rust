@@ -1,9 +1,7 @@
 use anyhow::{Result, bail};
 use regex::Regex;
-use std::cmp;
 use std::collections::HashSet;
 use std::fs::File;
-use std::ops::Index;
 use std::os::unix::fs::FileExt;
 
 const FILE_HEADER_LENGTH: usize = 100;
@@ -28,14 +26,22 @@ struct SqliteSchemaEntry {
 
 impl SqliteSchemaEntry {
     fn from_cell(cell: &CellTableBtreeLeaf) -> SqliteSchemaEntry {
-        let obj_type = String::from_utf8(cell.payload.raw_columns[0].clone()).unwrap();
-        let name = String::from_utf8(cell.payload.raw_columns[1].clone()).unwrap();
-        let tbl_name = String::from_utf8(cell.payload.raw_columns[2].clone()).unwrap();
+        let obj_type = str::from_utf8(&cell.payload.raw_columns[0])
+            .unwrap()
+            .to_string();
+        let name = str::from_utf8(&cell.payload.raw_columns[1])
+            .unwrap()
+            .to_string();
+        let tbl_name = str::from_utf8(&cell.payload.raw_columns[2])
+            .unwrap()
+            .to_string();
         let rootpage_serial_type = cell.payload.header.serial_types[3];
-        let rootpage_serial_raw = cell.payload.raw_columns[3].clone();
+        let rootpage_serial_raw = &cell.payload.raw_columns[3];
         let rootpage =
             IndexValue::value_to_row_id(rootpage_serial_type, &rootpage_serial_raw) as u32;
-        let sql = String::from_utf8(cell.payload.raw_columns[4].clone()).unwrap();
+        let sql = str::from_utf8(&cell.payload.raw_columns[4])
+            .unwrap()
+            .to_string();
         SqliteSchemaEntry {
             obj_type,
             name,
@@ -282,7 +288,7 @@ impl Row {
 
     fn value_to_string(serial_type: u16, value: &[u8]) -> String {
         if serial_type >= 13 && serial_type % 2 == 1 {
-            return String::from_utf8(value.to_vec()).unwrap();
+            return str::from_utf8(value).unwrap().to_string();
         }
 
         match serial_type {
@@ -565,27 +571,39 @@ fn read_page(file: &mut File, page_number: u32, page_size: u16) -> Page {
 }
 
 fn read_cells_table_btree_leaf(page: &Page) -> Vec<CellTableBtreeLeaf> {
-    (0..page.header.num_cells)
-        .map(|i| CellTableBtreeLeaf::read(&page, page.cell_pointers[i as usize]))
-        .collect()
+    let mut cells = Vec::with_capacity(page.header.num_cells as usize);
+    for i in 0..page.header.num_cells {
+        let cell = CellTableBtreeLeaf::read(&page, page.cell_pointers[i as usize]);
+        cells.push(cell);
+    }
+    cells
 }
 
 fn read_cells_table_btree_interior(page: &Page) -> Vec<CellTableBtreeInterior> {
-    (0..page.header.num_cells)
-        .map(|i| CellTableBtreeInterior::read(&page, page.cell_pointers[i as usize]))
-        .collect()
+    let mut cells = Vec::with_capacity(page.header.num_cells as usize);
+    for i in 0..page.header.num_cells {
+        let cell = CellTableBtreeInterior::read(&page, page.cell_pointers[i as usize]);
+        cells.push(cell);
+    }
+    cells
 }
 
 fn read_cells_index_btree_leaf(page: &Page) -> Vec<CellIndexBtreeLeaf> {
-    (0..page.header.num_cells)
-        .map(|i| CellIndexBtreeLeaf::read(&page, page.cell_pointers[i as usize]))
-        .collect()
+    let mut cells = Vec::with_capacity(page.header.num_cells as usize);
+    for i in 0..page.header.num_cells {
+        let cell = CellIndexBtreeLeaf::read(&page, page.cell_pointers[i as usize]);
+        cells.push(cell);
+    }
+    cells
 }
 
 fn read_cells_index_btree_interior(page: &Page) -> Vec<CellIndexBtreeInterior> {
-    (0..page.header.num_cells)
-        .map(|i| CellIndexBtreeInterior::read(&page, page.cell_pointers[i as usize]))
-        .collect()
+    let mut cells = Vec::with_capacity(page.header.num_cells as usize);
+    for i in 0..page.header.num_cells {
+        let cell = CellIndexBtreeInterior::read(&page, page.cell_pointers[i as usize]);
+        cells.push(cell);
+    }
+    cells
 }
 
 fn count_rows(file: &mut File, database: &Database, table: &Table) -> u16 {
@@ -899,7 +917,7 @@ mod tests {
         // 0xC2, 0x91, 0x00 -> (0x42 << 14) | (0x11 << 7) | 0x00
         let input = [0xC2, 0x91, 0x00];
         let (value, _, rest) = read_next_be_varint(&input);
-        let expected = (((0x42u16 << 7) | 0x11) << 7) | 0x00;
+        let expected = ((0x42i64 << 14) | (0x11i64 << 7)) | 0x00i64;
         assert_eq!(value, expected);
         assert_eq!(rest, &[]);
     }
@@ -920,7 +938,7 @@ mod tests {
         // 0x01: msb not set, rest = 0x01
         // Calculation:
         // (((0x7F << 7) | 0x01) << 7) | 0x01 = ((0x3F80 | 0x01) << 7) | 0x01 = (0x3F81 << 7) | 0x01 = 0x1FC080 | 0x01 = 0x1FC081
-        assert_eq!(value2, (((0x7Fu16 << 7) | 0x01) << 7) | 0x01);
+        assert_eq!(value2, ((((0x7Fi64 << 7) | 0x01) << 7) | 0x01) as i64);
         assert_eq!(rest2, &[]);
     }
 
@@ -968,8 +986,13 @@ mod tests {
             serial_types: vec![0x09],
             col_values: vec![vec![]], // 0x09 maps to "1" regardless of value
         };
-        let columns = vec![0];
-        assert_eq!(row.output_format(&columns, 100), "1");
+        let col = Column {
+            name: "col".to_string(),
+            order: 0,
+            is_primary_key: false,
+        };
+        let columns = vec![&col];
+        assert_eq!(row.output_format(&columns), "1");
     }
 
     #[test]
@@ -980,7 +1003,17 @@ mod tests {
             serial_types: vec![0x08, 0x09],
             col_values: vec![vec![], vec![]],
         };
-        assert_eq!(row.output_format(&[0, 1], 100), "0|1");
+        let col1 = Column {
+            name: "col1".to_string(),
+            order: 0,
+            is_primary_key: false,
+        };
+        let col2 = Column {
+            name: "col2".to_string(),
+            order: 1,
+            is_primary_key: false,
+        };
+        assert_eq!(row.output_format(&vec![&col1, &col2]), "0|1");
     }
 
     #[test]
@@ -991,7 +1024,12 @@ mod tests {
             serial_types: vec![13],
             col_values: vec![b"foo".to_vec()],
         };
-        assert_eq!(row.output_format(&[0], 100), "foo");
+        let col = Column {
+            name: "col".to_string(),
+            order: 0,
+            is_primary_key: false,
+        };
+        assert_eq!(row.output_format(&vec![&col]), "foo");
     }
 
     #[test]
@@ -1002,6 +1040,21 @@ mod tests {
             serial_types: vec![0x09, 0x08, 13],
             col_values: vec![vec![], vec![], b"abc".to_vec()],
         };
-        assert_eq!(row.output_format(&[2, 0, 1], 100), "abc|1|0");
+        let col1 = Column {
+            name: "col1".to_string(),
+            order: 0,
+            is_primary_key: false,
+        };
+        let col2 = Column {
+            name: "col2".to_string(),
+            order: 1,
+            is_primary_key: false,
+        };
+        let col3 = Column {
+            name: "col3".to_string(),
+            order: 2,
+            is_primary_key: false,
+        };
+        assert_eq!(row.output_format(&vec![&col3, &col1, &col2]), "abc|1|0");
     }
 }
