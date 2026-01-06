@@ -165,7 +165,7 @@ pub struct CellTableBtreeInterior {
 impl CellTableBtreeInterior {
     pub(crate) fn read(page: &Page, cell_offset: u16) -> Self {
         let cell = &page.raw_page[cell_offset as usize..];
-        let left_child_page_number = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
+        let left_child_page_number = u32::from_be_bytes(cell[0..4].try_into().unwrap());
         let (integer_key, _, _) = crate::common::read_next_be_varint(&cell[4..]);
         CellTableBtreeInterior {
             left_child_page_number: left_child_page_number,
@@ -225,7 +225,7 @@ pub fn read_page_size(file: &mut File) -> u16 {
     let mut header: [u8; FILE_HEADER_LENGTH] = [0; FILE_HEADER_LENGTH];
     file.read_exact_at(&mut header, 0).unwrap();
     // The page size is stored at the 16th byte offset, using 2 bytes in big-endian order
-    u16::from_be_bytes([header[16], header[17]])
+    u16::from_be_bytes(header[16..18].try_into().unwrap())
 }
 
 #[derive(Debug)]

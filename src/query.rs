@@ -170,8 +170,8 @@ fn row_ids_for_index_page(
             let right_most = page.header.right_most_page_number.unwrap();
             let cells = page.read_cells_index_btree_interior();
 
-            let chosen_cells: Vec<CellIndexBtreeInterior> = cells
-                .into_iter()
+            let chosen_cells: Vec<&CellIndexBtreeInterior> = cells
+                .iter()
                 .filter(|c| c.index_value.value_as_string >= cond.value)
                 .collect();
 
@@ -188,9 +188,9 @@ fn row_ids_for_index_page(
             child_page_numbers.push(right_most);
 
             let mut row_ids: Vec<u64> = child_page_numbers
-                .into_iter()
+                .iter()
                 .map(|page_number| {
-                    let page = Page::read(file, page_number, database.page_size);
+                    let page = Page::read(file, *page_number, database.page_size);
                     row_ids_for_index_page(file, database, table, cond, &page)
                 })
                 .flatten()
