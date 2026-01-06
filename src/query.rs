@@ -1,10 +1,11 @@
+use crate::common::value_to_string;
 use crate::database::Database;
 use crate::page::{
-    CellIndexBtreeInterior, PAGE_HEADER_LENGTH_BASE, PAGE_TYPE_INDEX_BTREE_INTERIOR,
-    PAGE_TYPE_INDEX_BTREE_LEAF, PAGE_TYPE_TABLE_BTREE_INTERIOR, PAGE_TYPE_TABLE_BTREE_LEAF, Page,
-    Row,
+    CellIndexBtreeInterior, CellTableBtreeLeaf, PAGE_HEADER_LENGTH_BASE,
+    PAGE_TYPE_INDEX_BTREE_INTERIOR, PAGE_TYPE_INDEX_BTREE_LEAF, PAGE_TYPE_TABLE_BTREE_INTERIOR,
+    PAGE_TYPE_TABLE_BTREE_LEAF, Page,
 };
-use crate::schema::{Table, TableIndex};
+use crate::schema::{Column, Table, TableIndex};
 use regex::Regex;
 use std::collections::HashSet;
 use std::fs::File;
@@ -67,7 +68,7 @@ pub fn count_rows(file: &mut File, database: &Database, table: &Table) -> u16 {
     file.read_exact_at(&mut rootpage_header, rootpage_offset)
         .unwrap();
     // assuming this is a btree leaf page, number of cells is number of rows
-    u16::from_be_bytes([rootpage_header[3], rootpage_header[4]])
+    u16::from_be_bytes(rootpage_header[3..5].try_into().unwrap())
 }
 
 pub fn scan_rows_by_query_for_page(
@@ -76,32 +77,30 @@ pub fn scan_rows_by_query_for_page(
     table: &Table,
     query: &SelectQuery,
     page: &Page,
-) -> Vec<Row> {
+) -> Vec<CellTableBtreeLeaf> {
     match page.header.page_type {
         PAGE_TYPE_TABLE_BTREE_LEAF => {
-            let col_idx = query
+            let column = query
                 .condition
                 .as_ref()
                 .map(|cond| table.column_by_name(&cond.col_name));
-            page.read_cells_table_btree_leaf()
-                .into_iter()
-                .map(Row::from_cell)
-                .filter(|row| {
-                    if let Some(cond) = &query.condition {
-                        row.match_column(col_idx.unwrap(), &cond.value)
-                    } else {
-                        true
-                    }
-                })
-                .collect()
+            let mut rows: Vec<CellTableBtreeLeaf> = page.read_cells_table_btree_leaf();
+            rows.retain(|row| {
+                if let Some(cond) = &query.condition {
+                    row_match_column_value(row, column.unwrap(), &cond.value)
+                } else {
+                    true
+                }
+            });
+            rows
         }
 
         PAGE_TYPE_TABLE_BTREE_INTERIOR => {
-            let mut child_page_numbers: Vec<u32> = page
-                .read_cells_table_btree_interior()
-                .into_iter()
-                .map(|interior| interior.left_child_page_number)
-                .collect();
+            let cells = page.read_cells_table_btree_interior();
+            let mut child_page_numbers: Vec<u32> = Vec::with_capacity(cells.len() + 1);
+            cells.iter().for_each(|cell| {
+                child_page_numbers.push(cell.left_child_page_number);
+            });
             child_page_numbers.push(page.header.right_most_page_number.unwrap());
 
             child_page_numbers
@@ -110,6 +109,7 @@ pub fn scan_rows_by_query_for_page(
                     let page = Page::read(file, page_number, database.page_size);
                     scan_rows_by_query_for_page(file, database, table, query, &page)
                 })
+                // this could potentially allocate a lot of memory if the result has many rows
                 .flatten()
                 .collect()
         }
@@ -123,7 +123,7 @@ pub fn scan_rows_by_query(
     database: &Database,
     table: &Table,
     query: &SelectQuery,
-) -> Vec<Row> {
+) -> Vec<CellTableBtreeLeaf> {
     let page = Page::read(file, table.rootpage, database.page_size);
     scan_rows_by_query_for_page(file, database, table, query, &page)
 }
@@ -191,19 +191,17 @@ pub fn filter_rows_by_row_ids_for_page(
     table: &Table,
     page: &Page,
     row_ids: &[u64],
-) -> Vec<Row> {
+) -> Vec<CellTableBtreeLeaf> {
     match page.header.page_type {
         PAGE_TYPE_TABLE_BTREE_LEAF => {
             let row_ids_set: HashSet<u64> = row_ids.iter().cloned().collect();
-            page.read_cells_table_btree_leaf()
-                .into_iter()
-                .filter(|cell| row_ids_set.contains(&cell.row_id))
-                .map(Row::from_cell)
-                .collect()
+            let mut rows: Vec<CellTableBtreeLeaf> = page.read_cells_table_btree_leaf();
+            rows.retain(|row| row_ids_set.contains(&row.row_id));
+            rows
         }
 
         PAGE_TYPE_TABLE_BTREE_INTERIOR => {
-            let mut rows: Vec<Row> = Vec::new();
+            let mut rows: Vec<CellTableBtreeLeaf> = Vec::new();
             let mut candidates = row_ids.to_vec();
 
             let cells = page.read_cells_table_btree_interior();
@@ -224,6 +222,7 @@ pub fn filter_rows_by_row_ids_for_page(
                 }
             });
 
+            // any remaining candidate row ids are potentially in the right most page
             if !candidates.is_empty() {
                 let page = Page::read(
                     file,
@@ -252,7 +251,7 @@ pub fn filter_rows(
     table: &Table,
     query: &SelectQuery,
     index: &TableIndex,
-) -> Vec<Row> {
+) -> Vec<CellTableBtreeLeaf> {
     let index_page = Page::read(file, index.rootpage, database.page_size);
 
     let mut row_ids = row_ids_for_index_page(
@@ -262,6 +261,7 @@ pub fn filter_rows(
         query.condition.as_ref().unwrap(),
         &index_page,
     );
+    // this is important for key partitioning logic in filter_rows_by_row_ids_for_page
     row_ids.sort();
 
     let data_page = Page::read(file, table.rootpage, database.page_size);
@@ -273,7 +273,7 @@ pub fn scan_or_filter_rows(
     database: &Database,
     table: &Table,
     query: &SelectQuery,
-) -> Vec<Row> {
+) -> Vec<CellTableBtreeLeaf> {
     if let Some(cond) = &query.condition {
         let index = database.index_by_table(&table.tbl_name, &cond.col_name);
         if let Some(index) = index {
@@ -289,11 +289,182 @@ pub fn handle_query(file: &mut File, database: &Database, table: &Table, query: 
         return;
     }
     let rows = scan_or_filter_rows(file, database, table, query);
-    let columns = table.columns_by_names(&query.columns);
+    let select_columns = table.columns_by_names(&query.columns);
     let result = rows
         .iter()
-        .map(|row| row.output_format(&columns))
+        .map(|row| output_row(row, &select_columns))
         .collect::<Vec<String>>()
         .join("\n");
     println!("{}", result);
+}
+
+pub fn row_match_column_value(row: &CellTableBtreeLeaf, col: &Column, value: &str) -> bool {
+    let col_value = &row.payload.raw_columns[col.order];
+    let serial_type = row.payload.header.serial_types[col.order];
+    value_to_string(serial_type, col_value) == value
+}
+
+pub fn output_row(row: &CellTableBtreeLeaf, columns: &Vec<&Column>) -> String {
+    let result = columns
+        .iter()
+        .map(|&col| {
+            if col.is_primary_key {
+                return row.row_id.to_string();
+            }
+            let col_value = &row.payload.raw_columns[col.order];
+            let serial_type = row.payload.header.serial_types[col.order];
+            value_to_string(serial_type, col_value)
+        })
+        .collect::<Vec<String>>()
+        .join("|");
+    result.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_sql_query_multi_columns() {
+        let query = SelectQuery::new("SELECT name, color FROM apples");
+        assert_eq!(query.tbl_name, "apples");
+        assert!(!query.is_count);
+        assert_eq!(query.columns, vec!["name", "color"]);
+        assert!(query.condition.is_none());
+    }
+
+    #[test]
+    fn test_parse_sql_query_count() {
+        let query = SelectQuery::new("SELECT COUNT(*) FROM apples");
+        assert_eq!(query.tbl_name, "apples");
+        assert!(query.is_count);
+        assert!(query.condition.is_none());
+    }
+
+    #[test]
+    fn test_parse_sql_query_with_where_clause() {
+        let query = SelectQuery::new("SELECT name, color FROM apples WHERE color = 'Yellow'");
+        assert_eq!(query.tbl_name, "apples");
+        assert!(!query.is_count);
+        assert_eq!(query.columns, vec!["name", "color"]);
+        assert!(query.condition.is_some());
+        let cond = query.condition.unwrap();
+        assert_eq!(cond.col_name, "color");
+        assert_eq!(cond.value, "Yellow");
+    }
+
+    #[test]
+    fn test_output_row_single_column() {
+        use crate::page::CellTableBtreeLeaf;
+        use crate::record::{RecordFormat, RecordFormatHeader};
+
+        let row = CellTableBtreeLeaf {
+            num_of_bytes: 0,
+            row_id: 10,
+            payload: RecordFormat {
+                header: RecordFormatHeader {
+                    header_size: 3,
+                    serial_types: vec![0x09],
+                },
+                raw_columns: vec![vec![]], // 0x09 maps to "1" regardless of value
+            },
+        };
+        let col = crate::schema::Column {
+            name: "col".to_string(),
+            order: 0,
+            is_primary_key: false,
+        };
+        let columns = vec![&col];
+        assert_eq!(output_row(&row, &columns), "1");
+    }
+
+    #[test]
+    fn test_output_row_multiple_columns() {
+        use crate::page::CellTableBtreeLeaf;
+        use crate::record::{RecordFormat, RecordFormatHeader};
+
+        // Serial types 0x08: "0", 0x09: "1"
+        let row = CellTableBtreeLeaf {
+            num_of_bytes: 0,
+            row_id: 10,
+            payload: RecordFormat {
+                header: RecordFormatHeader {
+                    header_size: 4,
+                    serial_types: vec![0x08, 0x09],
+                },
+                raw_columns: vec![vec![], vec![]],
+            },
+        };
+        let col1 = crate::schema::Column {
+            name: "col1".to_string(),
+            order: 0,
+            is_primary_key: false,
+        };
+        let col2 = crate::schema::Column {
+            name: "col2".to_string(),
+            order: 1,
+            is_primary_key: false,
+        };
+        assert_eq!(output_row(&row, &vec![&col1, &col2]), "0|1");
+    }
+
+    #[test]
+    fn test_output_row_text_column() {
+        use crate::page::CellTableBtreeLeaf;
+        use crate::record::{RecordFormat, RecordFormatHeader};
+
+        // Serial type 13: text value "foo"
+        let row = CellTableBtreeLeaf {
+            num_of_bytes: 0,
+            row_id: 10,
+            payload: RecordFormat {
+                header: RecordFormatHeader {
+                    header_size: 4,
+                    serial_types: vec![13],
+                },
+                raw_columns: vec![b"foo".to_vec()],
+            },
+        };
+        let col = crate::schema::Column {
+            name: "col".to_string(),
+            order: 0,
+            is_primary_key: false,
+        };
+        assert_eq!(output_row(&row, &vec![&col]), "foo");
+    }
+
+    #[test]
+    fn test_output_row_all_types() {
+        use crate::page::CellTableBtreeLeaf;
+        use crate::record::{RecordFormat, RecordFormatHeader};
+
+        // 0x09: "1", 0x08: "0", 13: text
+        let row = CellTableBtreeLeaf {
+            num_of_bytes: 0,
+            row_id: 10,
+            payload: RecordFormat {
+                header: RecordFormatHeader {
+                    header_size: 5,
+                    serial_types: vec![0x09, 0x08, 13],
+                },
+                raw_columns: vec![vec![], vec![], b"abc".to_vec()],
+            },
+        };
+        let col1 = crate::schema::Column {
+            name: "col1".to_string(),
+            order: 0,
+            is_primary_key: false,
+        };
+        let col2 = crate::schema::Column {
+            name: "col2".to_string(),
+            order: 1,
+            is_primary_key: false,
+        };
+        let col3 = crate::schema::Column {
+            name: "col3".to_string(),
+            order: 2,
+            is_primary_key: false,
+        };
+        assert_eq!(output_row(&row, &vec![&col3, &col1, &col2]), "abc|1|0");
+    }
 }

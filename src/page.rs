@@ -230,45 +230,6 @@ pub fn read_page_size(file: &mut File) -> u16 {
 }
 
 #[derive(Debug)]
-pub struct Row {
-    pub row_id: u64,
-    pub serial_types: Vec<u16>,   // serial type of each column
-    pub col_values: Vec<Vec<u8>>, // value of each column, in bytes
-}
-
-impl Row {
-    pub fn from_cell(cell: CellTableBtreeLeaf) -> Row {
-        Row {
-            row_id: cell.row_id,
-            serial_types: cell.payload.header.serial_types,
-            col_values: cell.payload.raw_columns,
-        }
-    }
-
-    pub fn output_format(&self, columns: &Vec<&crate::schema::Column>) -> String {
-        let result = columns
-            .iter()
-            .map(|&col| {
-                if col.is_primary_key {
-                    return self.row_id.to_string();
-                }
-                let col_value = &self.col_values[col.order];
-                let serial_type = self.serial_types[col.order];
-                value_to_string(serial_type, col_value)
-            })
-            .collect::<Vec<String>>()
-            .join("|");
-        result.to_string()
-    }
-
-    pub fn match_column(&self, col: &crate::schema::Column, value: &str) -> bool {
-        let col_value = &self.col_values[col.order];
-        let serial_type = self.serial_types[col.order];
-        value_to_string(serial_type, col_value) == value
-    }
-}
-
-#[derive(Debug)]
 pub struct IndexValue {
     pub row_id: u64,
     pub value_as_string: String,

@@ -80,3 +80,63 @@ pub fn value_to_row_id(serial_type: u16, value: &[u8]) -> u64 {
         _ => unreachable!("invalid serial type: {} for row_id", serial_type),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_next_be_varint_single_byte() {
+        let input = [0x05u8];
+        let (value, _, rest) = read_next_be_varint(&input);
+        assert_eq!(value, 5);
+        assert_eq!(rest, &[]);
+    }
+
+    #[test]
+    fn test_read_next_be_varint_two_bytes() {
+        // 0x81 0x05 means: ((0x01)<<7 | 0x05) = (0x01 << 7) | 0x05 = 0x80 | 0x05 = 0x85
+        let input = [0x81, 0x05];
+        let (value, _, rest) = read_next_be_varint(&input);
+        assert_eq!(value, 133);
+        assert_eq!(rest, &[]);
+    }
+
+    #[test]
+    fn test_read_next_be_varint_various_sequences() {
+        // 0xC2, 0x91, 0x00 -> (0x42 << 14) | (0x11 << 7) | 0x00
+        let input = [0xC2, 0x91, 0x00];
+        let (value, _, rest) = read_next_be_varint(&input);
+        let expected = ((0x42i64 << 14) | (0x11i64 << 7)) | 0x00i64;
+        assert_eq!(value, expected);
+        assert_eq!(rest, &[]);
+    }
+
+    #[test]
+    fn test_read_next_be_varint_rest_slice() {
+        let input = [0x05, 0xFF, 0x81, 0x01];
+        // Should only read first varint, 0x05
+        let (value, _, rest) = read_next_be_varint(&input);
+        assert_eq!(value, 5);
+        assert_eq!(rest, &input[1..]);
+        // Read next varint from rest
+        let (value2, _, rest2) = read_next_be_varint(rest);
+        // [0xFF, 0x81, 0x01]: should read 0x7F, as 0xFF & 0x7F = 0x7F, but msb not clear, then 0x81 & 0x7F = 0x01, msb set, so go again, 0x01 & 0x7F = 0x01, msb not set, so stop there
+        // Actually, the code interprets each byte with msb set as continuation, with each 7 bits appended on the right for each new byte, so:
+        // 0xFF: msb set, rest = 0x7F
+        // 0x81: msb set, rest = 0x01
+        // 0x01: msb not set, rest = 0x01
+        // Calculation:
+        // (((0x7F << 7) | 0x01) << 7) | 0x01 = ((0x3F80 | 0x01) << 7) | 0x01 = (0x3F81 << 7) | 0x01 = 0x1FC080 | 0x01 = 0x1FC081
+        assert_eq!(value2, ((((0x7Fi64 << 7) | 0x01) << 7) | 0x01) as i64);
+        assert_eq!(rest2, &[]);
+    }
+
+    #[test]
+    fn test_read_next_be_varint_empty_slice() {
+        let input = [];
+        let (value, _, rest) = read_next_be_varint(&input);
+        assert_eq!(value, 0);
+        assert_eq!(rest, &[]);
+    }
+}

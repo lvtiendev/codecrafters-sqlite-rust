@@ -14,8 +14,8 @@ impl Database {
         let page = Page::read(file, 1, page_size);
         let schema_entries = page
             .read_cells_table_btree_leaf()
-            .into_iter()
-            .map(|cell| SqliteSchemaEntry::from_cell(&cell))
+            .iter()
+            .map(|cell| SqliteSchemaEntry::from_cell(cell))
             .collect();
         Database {
             schema_entries,
