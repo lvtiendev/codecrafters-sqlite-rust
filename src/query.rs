@@ -1,15 +1,13 @@
 use crate::common::value_to_string;
 use crate::database::Database;
 use crate::page::{
-    CellIndexBtreeInterior, CellTableBtreeLeaf, PAGE_HEADER_LENGTH_BASE,
-    PAGE_TYPE_INDEX_BTREE_INTERIOR, PAGE_TYPE_INDEX_BTREE_LEAF, PAGE_TYPE_TABLE_BTREE_INTERIOR,
-    PAGE_TYPE_TABLE_BTREE_LEAF, Page,
+    CellIndexBtreeInterior, CellTableBtreeLeaf, PAGE_TYPE_INDEX_BTREE_INTERIOR,
+    PAGE_TYPE_INDEX_BTREE_LEAF, PAGE_TYPE_TABLE_BTREE_INTERIOR, PAGE_TYPE_TABLE_BTREE_LEAF, Page,
 };
 use crate::schema::{Column, Table, TableIndex};
 use regex::Regex;
 use std::collections::HashSet;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 
 #[derive(Debug)]
 pub struct EqualCondition {
@@ -62,16 +60,37 @@ impl SelectQuery {
     }
 }
 
-pub fn count_rows(file: &mut File, database: &Database, table: &Table) -> u16 {
-    let rootpage_offset = (table.rootpage - 1) as u64 * database.page_size as u64;
-    let mut rootpage_header: [u8; PAGE_HEADER_LENGTH_BASE] = [0; PAGE_HEADER_LENGTH_BASE];
-    file.read_exact_at(&mut rootpage_header, rootpage_offset)
-        .unwrap();
-    // assuming this is a btree leaf page, number of cells is number of rows
-    u16::from_be_bytes(rootpage_header[3..5].try_into().unwrap())
+fn count_rows(file: &mut File, database: &Database, table: &Table) -> u16 {
+    let page = Page::read(file, table.rootpage, database.page_size);
+    count_rows_for_page(file, database, &page)
 }
 
-pub fn scan_rows_by_query_for_page(
+fn count_rows_for_page(file: &mut File, database: &Database, page: &Page) -> u16 {
+    match page.header.page_type {
+        PAGE_TYPE_TABLE_BTREE_LEAF => page.header.num_cells,
+
+        PAGE_TYPE_TABLE_BTREE_INTERIOR => {
+            let cells = page.read_cells_table_btree_interior();
+            let mut child_page_numbers: Vec<u32> = Vec::with_capacity(cells.len() + 1);
+            cells.iter().for_each(|cell| {
+                child_page_numbers.push(cell.left_child_page_number);
+            });
+            child_page_numbers.push(page.header.right_most_page_number.unwrap());
+
+            child_page_numbers
+                .into_iter()
+                .map(|page_number| {
+                    let page = Page::read(file, page_number, database.page_size);
+                    count_rows_for_page(file, database, &page)
+                })
+                .sum()
+        }
+
+        _ => unreachable!("invalid page type: {}", page.header.page_type),
+    }
+}
+
+fn scan_rows_by_query_for_page(
     file: &mut File,
     database: &Database,
     table: &Table,
@@ -118,7 +137,7 @@ pub fn scan_rows_by_query_for_page(
     }
 }
 
-pub fn scan_rows_by_query(
+fn scan_rows_by_query(
     file: &mut File,
     database: &Database,
     table: &Table,
@@ -128,7 +147,7 @@ pub fn scan_rows_by_query(
     scan_rows_by_query_for_page(file, database, table, query, &page)
 }
 
-pub fn row_ids_for_index_page(
+fn row_ids_for_index_page(
     file: &mut File,
     database: &Database,
     table: &Table,
@@ -185,7 +204,7 @@ pub fn row_ids_for_index_page(
     }
 }
 
-pub fn filter_rows_by_row_ids_for_page(
+fn filter_rows_by_row_ids_for_page(
     file: &mut File,
     database: &Database,
     table: &Table,
@@ -245,7 +264,7 @@ pub fn filter_rows_by_row_ids_for_page(
     }
 }
 
-pub fn filter_rows(
+fn filter_rows(
     file: &mut File,
     database: &Database,
     table: &Table,
@@ -268,7 +287,7 @@ pub fn filter_rows(
     filter_rows_by_row_ids_for_page(file, database, table, &data_page, &row_ids)
 }
 
-pub fn scan_or_filter_rows(
+fn scan_or_filter_rows(
     file: &mut File,
     database: &Database,
     table: &Table,
@@ -298,13 +317,13 @@ pub fn handle_query(file: &mut File, database: &Database, table: &Table, query: 
     println!("{}", result);
 }
 
-pub fn row_match_column_value(row: &CellTableBtreeLeaf, col: &Column, value: &str) -> bool {
+fn row_match_column_value(row: &CellTableBtreeLeaf, col: &Column, value: &str) -> bool {
     let col_value = &row.payload.raw_columns[col.order];
     let serial_type = row.payload.header.serial_types[col.order];
     value_to_string(serial_type, col_value) == value
 }
 
-pub fn output_row(row: &CellTableBtreeLeaf, columns: &Vec<&Column>) -> String {
+fn output_row(row: &CellTableBtreeLeaf, columns: &Vec<&Column>) -> String {
     let result = columns
         .iter()
         .map(|&col| {

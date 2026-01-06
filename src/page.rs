@@ -3,10 +3,9 @@ use crate::record::RecordFormat;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
-pub const FILE_HEADER_LENGTH: usize = 100;
-
-pub const PAGE_HEADER_LENGTH_BASE: usize = 8;
-pub const PAGE_HEADER_LENGTH_RIGHT_MOST_PAGE_NUMBER: usize = 4;
+const FILE_HEADER_LENGTH: usize = 100;
+const PAGE_HEADER_LENGTH_BASE: usize = 8;
+const PAGE_HEADER_LENGTH_RIGHT_MOST_PAGE_NUMBER: usize = 4;
 
 pub const PAGE_TYPE_TABLE_BTREE_LEAF: u8 = 0x0d;
 pub const PAGE_TYPE_TABLE_BTREE_INTERIOR: u8 = 0x05;
@@ -17,7 +16,7 @@ pub const PAGE_TYPE_INDEX_BTREE_INTERIOR: u8 = 0x02;
 pub struct PageHeader {
     pub page_type: u8,
     pub num_cells: u16,
-    pub cell_content_offset: u16,
+    cell_content_offset: u16,
     pub right_most_page_number: Option<u32>,
 }
 
@@ -138,7 +137,7 @@ pub struct CellTableBtreeLeaf {
 }
 
 impl CellTableBtreeLeaf {
-    pub fn read(page: &Page, cell_offset: u16) -> CellTableBtreeLeaf {
+    pub(crate) fn read(page: &Page, cell_offset: u16) -> Self {
         let cell = &page.raw_page[cell_offset as usize..];
         let mut current_offset: usize = 0;
 
@@ -164,7 +163,7 @@ pub struct CellTableBtreeInterior {
 }
 
 impl CellTableBtreeInterior {
-    pub fn read(page: &Page, cell_offset: u16) -> CellTableBtreeInterior {
+    pub(crate) fn read(page: &Page, cell_offset: u16) -> Self {
         let cell = &page.raw_page[cell_offset as usize..];
         let left_child_page_number = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
         let (integer_key, _, _) = crate::common::read_next_be_varint(&cell[4..]);
@@ -181,7 +180,7 @@ pub struct CellIndexBtreeLeaf {
 }
 
 impl CellIndexBtreeLeaf {
-    pub fn read(page: &Page, cell_offset: u16) -> CellIndexBtreeLeaf {
+    pub(crate) fn read(page: &Page, cell_offset: u16) -> Self {
         let cell = &page.raw_page[cell_offset as usize..];
         let mut current_offset: usize = 0;
 
@@ -204,7 +203,7 @@ pub struct CellIndexBtreeInterior {
 }
 
 impl CellIndexBtreeInterior {
-    pub fn read(page: &Page, cell_offset: u16) -> CellIndexBtreeInterior {
+    pub(crate) fn read(page: &Page, cell_offset: u16) -> Self {
         let cell = &page.raw_page[cell_offset as usize..];
         let left_child_page_number = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
 
@@ -236,7 +235,7 @@ pub struct IndexValue {
 }
 
 impl IndexValue {
-    pub fn new(payload: RecordFormat) -> IndexValue {
+    pub(crate) fn new(payload: RecordFormat) -> Self {
         // only support one STRING column followed by rowid for now
         let col_serial_type = payload.header.serial_types[0];
         let col_value = &payload.raw_columns[0];
